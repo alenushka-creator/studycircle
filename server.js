@@ -303,6 +303,30 @@ app.post('/api/classes/join', requireAuth, async (req, res) => {
       updatedAt: now
     }, { merge: true });
 
+    // Automatically mark matching pending friend invitations as accepted
+    if (req.user.email && req.user.email_verified) {
+      try {
+        const normalizedEmail = String(req.user.email).trim().toLowerCase();
+        const invSnap = await adminDb
+          .collection('invitations')
+          .where('inviteeEmail', '==', normalizedEmail)
+          .get();
+        const matching = invSnap.docs.filter((docSnap) => {
+          const data = docSnap.data();
+          return data.classId === classId && data.status === 'pending';
+        });
+        if (matching.length > 0) {
+          const batch = adminDb.batch();
+          matching.forEach((docSnap) => {
+            batch.update(docSnap.ref, { status: 'accepted' });
+          });
+          await batch.commit();
+        }
+      } catch (invErr) {
+        console.warn('Invitation acceptance update skipped:', invErr?.message || invErr);
+      }
+    }
+
     return res.json({ classId, name: classSnap.data().name });
   } catch (err) {
     console.error('POST /api/classes/join error:', err);

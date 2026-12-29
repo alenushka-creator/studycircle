@@ -7,6 +7,7 @@
   <meta name="description" content="StudyCircle helps classmates collaborate on homework calendars, real-time class chat, shared documents, and collaborative whiteboards across Greek, Math, History, ELA, Science, and Technology.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%230D7377'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='800' font-size='16'%3ESC%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/src/styles.css">
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
   <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
@@ -39,6 +40,7 @@
         <div id="sidebar-online-list" class="online-list">
           <div class="online-empty">Sign in and join a class to see who is online.</div>
         </div>
+        <button type="button" id="btn-sb-invite" class="btn btn-sm btn-sidebar-ghost hidden" style="width:100%;margin-top:8px">✉️ Invite Friends</button>
       </section>
 
       <div class="sidebar-footer">
@@ -84,6 +86,7 @@
             <span id="top-online-label">1 online</span>
           </button>
           <button type="button" id="btn-top-signin" class="btn btn-sm btn-primary">Sign in with Google</button>
+          <button type="button" id="btn-top-invite" class="btn btn-sm btn-warm hidden">✉️ Invite Friends</button>
           <button type="button" id="btn-top-class" class="btn btn-sm btn-secondary hidden">🔑 Class Code</button>
           <button type="button" id="btn-top-upload" class="btn btn-sm btn-primary hidden">+ Upload Assignment</button>
           <button type="button" id="btn-top-api" class="btn btn-sm btn-blue hidden">🔄 Pull via API</button>

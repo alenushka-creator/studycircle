@@ -99,6 +99,23 @@
         "updatedAt": { "type": "number" }
       },
       "required": ["classId", "ownerId", "subject", "title", "template", "strokes", "updatedByUid", "updatedByName", "updatedAt"]
+    },
+    "Invitation": {
+      "title": "Class Friend Invitation",
+      "description": "Email invitation sent by a student with the class code and join link (visible only to the inviter).",
+      "type": "object",
+      "properties": {
+        "classId": { "type": "string", "pattern": "^[A-Z0-9-]{4,20}$" },
+        "className": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "inviterName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "inviteeEmail": { "type": "string", "maxLength": 254 },
+        "note": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["pending", "accepted"] },
+        "deliveryMethod": { "type": "string", "enum": ["gmail_api", "email_link", "copied_link"] },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["classId", "className", "ownerId", "inviterName", "inviteeEmail", "status", "deliveryMethod", "createdAt"]
     }
   },
   "firestore": {
@@ -125,6 +142,10 @@
     "/whiteboards/{boardId}": {
       "schema": "Whiteboard",
       "description": "Real-time collaborative whiteboards shared within a class."
+    },
+    "/invitations/{inviteId}": {
+      "schema": "Invitation",
+      "description": "Private inviter-scoped record of friend invitations with class code and join status."
     }
   }
 }

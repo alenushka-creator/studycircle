@@ -318,6 +318,35 @@ h1, h2, h3, h4, p { margin-top: 0; }
 .btn-ghost { background: transparent; color: var(--text-2); } .btn-ghost:hover { background: var(--bg-subtle); color: var(--text); }
 .btn-danger { background: var(--coral-soft); color: var(--coral-text); border-color: #F5B7AE; }
 .btn-on-dark { background: #fff; color: var(--bg-sidebar); } .btn-on-dark:hover { background: var(--teal-soft); }
+.gsi-material-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  min-height: 40px;
+  padding: 8px 15px;
+  border-radius: var(--r-md);
+  border: 1px solid #334155;
+  background: #0F172A;
+  color: #fff;
+  font-size: .86rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .12s;
+}
+.gsi-material-button:hover { background: #1E293B; }
+.gsi-material-button:disabled { opacity: .55; cursor: not-allowed; }
+.invite-code-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: var(--teal-soft);
+  border: 1px solid #99D5D9;
+  border-radius: var(--r-md);
+  padding: 12px 14px;
+}
 
 /* Subject & Source Pills */
 .subject-pill {

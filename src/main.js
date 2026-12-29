@@ -20,10 +20,21 @@ import {
   signInWithGoogle,
   signOutUser
 } from './firebase.js';
+import {
+  clearAccessToken,
+  googleGIconSvg,
+  isGmailApiConfigured,
+  sendGmailInvite
+} from './services/googleAuth.js';
 
 const SUBJECTS = ['Greek', 'Math', 'History', 'ELA', 'Science', 'Technology'];
 const CHANNELS = ['All Class', ...SUBJECTS];
 const PRESET_COLORS = ['#0D7377', '#2563EB', '#4F46E5', '#D97706', '#059669', '#E0523D'];
+const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$/;
+
+const urlParams = new URLSearchParams(window.location.search);
+const rawInviteCode = (urlParams.get('code') || '').trim().toUpperCase();
+const INVITE_CODE_FROM_URL = /^[A-Z0-9-]{4,20}$/.test(rawInviteCode) ? rawInviteCode : '';
 
 const VIEW_META = {
   calendar: ['Shared Assignment Calendar', 'Upload assignments or pull from classroom feeds across Greek, Math, History, ELA, Science, and Technology'],
@@ -41,6 +52,7 @@ const state = {
   messages: [],
   docs: [],
   boards: [],
+  invitations: [],
   unsubs: [],
   heartbeatId: null,
   view: 'calendar',
@@ -362,6 +374,18 @@ function attachClassSubscriptions(classId) {
     (err) => handleFirestoreError(err, OperationType.LIST, 'whiteboards')
   ));
 
+  state.unsubs.push(onSnapshot(
+    query(collection(db, 'invitations'), where('ownerId', '==', state.user.uid)),
+    (snap) => {
+      state.invitations = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .filter((inv) => inv.classId === classId)
+        .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+      renderSentInvitesInModal();
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'invitations')
+  ));
+
   touchPresence(true);
   state.heartbeatId = setInterval(() => touchPresence(true), 45000);
 }
@@ -373,6 +397,8 @@ function renderChrome() {
   document.getElementById('sb-auth-signed-out').classList.toggle('hidden', signedIn);
   document.getElementById('sb-auth-signed-in').classList.toggle('hidden', !signedIn);
   document.getElementById('btn-top-signin').classList.toggle('hidden', signedIn);
+  document.getElementById('btn-top-invite').classList.toggle('hidden', !hasClass);
+  document.getElementById('btn-sb-invite').classList.toggle('hidden', !hasClass);
   document.getElementById('btn-top-class').classList.toggle('hidden', !signedIn);
   document.getElementById('btn-top-upload').classList.toggle('hidden', !hasClass);
   document.getElementById('btn-top-api').classList.toggle('hidden', !hasClass);
@@ -463,13 +489,19 @@ function renderSignedOutWelcome() {
   const main = document.getElementById('app-main');
   main.innerHTML = `
     <div class="stack-md">
+      ${INVITE_CODE_FROM_URL ? `
+        <div class="callout info" role="status">
+          <strong>✉️ You're invited to join class <span class="mono">${esc(INVITE_CODE_FROM_URL)}</span>!</strong>
+          Sign in with Google below and your class code will be pre-filled automatically.
+        </div>
+      ` : ''}
       <section class="hero-banner">
         <div>
           <h2>Collaborate with Your Class in One Organized Space</h2>
           <p>Share homework deadlines across Greek, Math, History, ELA, Science, and Technology—upload assignments or sync from classroom feeds, chat live with online classmates, edit shared study docs, and draw together on the whiteboard.</p>
         </div>
         <div class="row">
-          <button type="button" id="hero-signin-btn" class="btn btn-on-dark">Sign in with Google to Join a Class →</button>
+          <button type="button" id="hero-signin-btn" class="btn btn-on-dark">${INVITE_CODE_FROM_URL ? `Sign in with Google to Join ${esc(INVITE_CODE_FROM_URL)} →` : 'Sign in with Google to Join a Class →'}</button>
         </div>
       </section>
 
@@ -498,10 +530,17 @@ function renderNeedsClassSetup() {
   const defaultName = state.user?.displayName || 'Student';
   main.innerHTML = `
     <div class="stack-md" style="max-width:760px;margin:0 auto">
+      ${INVITE_CODE_FROM_URL ? `
+        <div class="callout info" role="status">
+          <strong>✉️ Invite Link Detected:</strong> Your class code <strong class="mono">${esc(INVITE_CODE_FROM_URL)}</strong> is ready to join!
+        </div>
+      ` : ''}
       <section class="card card-featured">
         <h2 class="section-title" style="font-size:1.3rem;margin-bottom:6px">Welcome, ${esc(defaultName)}! Join or Create Your Class</h2>
-        <p class="field-hint" style="margin-bottom:14px">Enter your class's special join code (try <strong>OAK-7B-2026</strong> to explore Class 7B right away) or create a brand-new class code to share with classmates. You can also upload your avatar photo!</p>
-        <button type="button" id="btn-open-class-setup" class="btn btn-primary">🔑 Enter Class Code &amp; Upload Avatar</button>
+        <p class="field-hint" style="margin-bottom:14px">${INVITE_CODE_FROM_URL
+          ? `Click below to join class <strong class="mono">${esc(INVITE_CODE_FROM_URL)}</strong> and upload your avatar photo.`
+          : 'Enter your class\'s special join code (try <strong>OAK-7B-2026</strong> to explore Class 7B right away) or create a brand-new class code to share with classmates. You can also upload your avatar photo!'}</p>
+        <button type="button" id="btn-open-class-setup" class="btn btn-primary">${INVITE_CODE_FROM_URL ? `🔑 Join Class ${esc(INVITE_CODE_FROM_URL)} & Upload Avatar` : '🔑 Enter Class Code & Upload Avatar'}</button>
       </section>
     </div>
   `;
@@ -573,8 +612,8 @@ function openClassAndProfileModal(initialTab = 'join') {
 
           <div id="pf-join-fields" class="field ${activeTab !== 'join' ? 'hidden' : ''}">
             <label for="pf-join-code">Special Class Code</label>
-            <input id="pf-join-code" class="input mono" maxlength="20" value="${esc(p.classId || 'OAK-7B-2026')}" placeholder="e.g., OAK-7B-2026">
-            <span class="field-hint">Use <strong>OAK-7B-2026</strong> for the starter Class 7B workspace, or enter a code shared by a classmate.</span>
+            <input id="pf-join-code" class="input mono" maxlength="20" value="${esc(p.classId || INVITE_CODE_FROM_URL || 'OAK-7B-2026')}" placeholder="e.g., OAK-7B-2026">
+            <span class="field-hint">${INVITE_CODE_FROM_URL && !p.classId ? `Pre-filled from your friend's invite link (<strong>${esc(INVITE_CODE_FROM_URL)}</strong>).` : 'Use <strong>OAK-7B-2026</strong> for the starter Class 7B workspace, or enter a code shared by a classmate.'}</span>
           </div>
 
           <div id="pf-create-fields" class="stack-sm ${activeTab !== 'create' ? 'hidden' : ''}">
@@ -1571,11 +1610,326 @@ function renderWhiteboardView() {
   });
 }
 
+/* ================= INVITE FRIENDS (EMAIL NOTIFICATION & CLASS CODE) ================= */
+function buildInviteContent(toEmail = '', note = '') {
+  const classId = state.profile?.classId || '';
+  const className = (state.classroom?.name || `Class ${classId}`).slice(0, 60);
+  const inviterName = state.profile?.displayName || state.user?.displayName || 'Your classmate';
+  const inviteUrl = `${window.location.origin}/?code=${encodeURIComponent(classId)}`;
+  const cleanNote = String(note || '').trim().slice(0, 240);
+  const subject = `Join ${className} on StudyCircle (Code: ${classId})`;
+
+  const lines = [
+    'Hi!',
+    '',
+    `${inviterName} invited you to join ${className} on StudyCircle so we can share our homework calendar, chat live, edit study docs, and whiteboard together.`
+  ];
+  if (cleanNote) {
+    lines.push('', `Message from ${inviterName}: "${cleanNote}"`);
+  }
+  lines.push(
+    '',
+    `Special Class Code: ${classId}`,
+    `Join Link: ${inviteUrl}`,
+    '',
+    'How to join:',
+    '1. Open the Join Link above and sign in with Google.',
+    `2. Confirm the class code (${classId}) and upload your avatar photo!`
+  );
+
+  const bodyText = lines.join('\n');
+  const cleanTo = String(toEmail || '').trim().toLowerCase();
+  const gmailWebUrl = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(cleanTo)}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyText)}`;
+  const mailtoUrl = `mailto:${encodeURIComponent(cleanTo)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyText)}`;
+
+  return { classId, className, inviterName, inviteUrl, cleanTo, cleanNote, subject, bodyText, gmailWebUrl, mailtoUrl };
+}
+
+async function copyTextSafe(text, successMsg) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(successMsg);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      toast(successMsg);
+    } catch {
+      toast('Copy failed — please select and copy the text manually.', true);
+    }
+    ta.remove();
+  }
+}
+
+async function recordInvitation(inviteeEmail, note, deliveryMethod) {
+  if (!state.user || !state.profile?.classId) return;
+  const className = (state.classroom?.name || `Class ${state.profile.classId}`).slice(0, 60);
+  await addDoc(collection(db, 'invitations'), {
+    classId: state.profile.classId,
+    className,
+    ownerId: state.user.uid,
+    inviterName: state.profile.displayName,
+    inviteeEmail: String(inviteeEmail).trim().toLowerCase(),
+    note: String(note || '').trim().slice(0, 240),
+    status: 'pending',
+    deliveryMethod,
+    createdAt: Date.now()
+  });
+}
+
+function renderSentInvitesInModal() {
+  const container = document.getElementById('invite-sent-list');
+  const countEl = document.getElementById('invite-sent-count');
+  if (countEl) countEl.textContent = `${state.invitations.length} sent`;
+  if (!container) return;
+  if (!state.invitations.length) {
+    container.innerHTML = '<div class="field-hint">No friend invitations sent yet. Enter a classmate\'s email above to send them your class code!</div>';
+    return;
+  }
+
+  const methodLabels = {
+    gmail_api: 'Sent via Gmail',
+    email_link: 'Email Compose',
+    copied_link: 'Copied Link'
+  };
+
+  container.innerHTML = state.invitations.map((inv) => {
+    const accepted = inv.status === 'accepted';
+    return `
+      <div class="item-card row-between" style="padding:10px 12px">
+        <div style="min-width:0">
+          <div class="row" style="gap:6px">
+            <strong class="ellipsis">${esc(inv.inviteeEmail)}</strong>
+            <span class="source-pill ${accepted ? 'done' : 'upload'}">${accepted ? '✓ Joined Class' : 'Pending'}</span>
+            <span class="field-hint">${esc(methodLabels[inv.deliveryMethod] || 'Invited')}</span>
+          </div>
+          ${inv.note ? `<div class="field-hint ellipsis" style="margin-top:2px">"${esc(inv.note)}"</div>` : ''}
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost" data-del-invite="${esc(inv.id)}" aria-label="Remove invitation for ${esc(inv.inviteeEmail)}">Remove</button>
+      </div>
+    `;
+  }).join('');
+
+  container.querySelectorAll('[data-del-invite]').forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.delInvite;
+      try {
+        await deleteDoc(doc(db, 'invitations', id));
+        toast('Invitation removed.');
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `invitations/${id}`);
+      }
+    };
+  });
+}
+
+function openConfirmGmailSendModal(toEmail, note) {
+  const info = buildInviteContent(toEmail, note);
+  const apiReady = isGmailApiConfigured();
+
+  openModal(
+    'Confirm Email Invitation',
+    `
+      <div class="stack-md">
+        <div class="callout info">
+          <strong>Review before sending:</strong> Please confirm you want to send <strong>1 email</strong> with your class code via Gmail.
+        </div>
+
+        <div class="item-card stack-sm" style="background:#F8FAFC">
+          <div><span class="field-hint">Action:</span> <strong>Send class invitation email via Gmail (1 email)</strong></div>
+          <div><span class="field-hint">To:</span> <strong class="mono">${esc(info.cleanTo)}</strong></div>
+          <div><span class="field-hint">Subject:</span> <strong>${esc(info.subject)}</strong></div>
+          <div><span class="field-hint">Class Code Included:</span> <strong class="mono">${esc(info.classId)}</strong></div>
+          <div>
+            <div class="field-hint" style="margin-bottom:4px">Message Preview:</div>
+            <pre style="margin:0;white-space:pre-wrap;font-family:inherit;font-size:.84rem;background:#FFFFFF;border:1px solid var(--border);border-radius:8px;padding:10px">${esc(info.bodyText)}</pre>
+          </div>
+        </div>
+
+        <div id="confirm-inv-alert" class="callout danger ${apiReady ? 'hidden' : ''}" role="alert">
+          ${apiReady ? '' : 'Direct in-app Gmail sending needs an OAuth Client ID configured by the site owner. You can send this exact email immediately with <strong>Open in Gmail</strong> or <strong>Open Email App</strong> below!'}
+        </div>
+
+        <div class="row-between">
+          <button type="button" id="cinv-back" class="btn btn-secondary">← Cancel &amp; Edit</button>
+          <div class="row">
+            ${apiReady ? `
+              <button type="button" id="cinv-send-api" class="btn btn-primary">Confirm &amp; Send via Gmail</button>
+            ` : `
+              <button type="button" id="cinv-open-gmail" class="btn btn-primary">✉️ Open in Gmail</button>
+              <button type="button" id="cinv-open-mailto" class="btn btn-secondary">📧 Open Email App</button>
+            `}
+          </div>
+        </div>
+      </div>
+    `,
+    () => {
+      document.getElementById('cinv-back').onclick = () => openInviteFriendsModal({ email: info.cleanTo, note: info.cleanNote });
+
+      const launchExternalCompose = async (url, label) => {
+        try {
+          await recordInvitation(info.cleanTo, info.cleanNote, 'email_link');
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, 'invitations');
+          return;
+        }
+        window.open(url, '_blank', 'noopener,noreferrer');
+        toast(`Opened ${label} with your class code for ${info.cleanTo}!`);
+        openInviteFriendsModal();
+      };
+
+      const gmailWebBtn = document.getElementById('cinv-open-gmail');
+      if (gmailWebBtn) gmailWebBtn.onclick = () => launchExternalCompose(info.gmailWebUrl, 'Gmail');
+
+      const mailtoBtn = document.getElementById('cinv-open-mailto');
+      if (mailtoBtn) mailtoBtn.onclick = () => launchExternalCompose(info.mailtoUrl, 'your email app');
+
+      const apiSendBtn = document.getElementById('cinv-send-api');
+      if (apiSendBtn) {
+        apiSendBtn.onclick = async () => {
+          const alertBox = document.getElementById('confirm-inv-alert');
+          alertBox.classList.add('hidden');
+          apiSendBtn.disabled = true;
+          apiSendBtn.textContent = 'Sending via Gmail...';
+          try {
+            await sendGmailInvite({ to: info.cleanTo, subject: info.subject, bodyText: info.bodyText });
+            await recordInvitation(info.cleanTo, info.cleanNote, 'gmail_api');
+            toast(`Invitation email sent to ${info.cleanTo}!`);
+            openInviteFriendsModal();
+          } catch (err) {
+            alertBox.innerHTML = `${esc(err.message || 'Could not send via Gmail right now.')} <div class="row" style="margin-top:8px"><button type="button" id="cinv-fallback-web" class="btn btn-sm btn-secondary">Open in Gmail Web Instead</button></div>`;
+            alertBox.classList.remove('hidden');
+            const fbBtn = document.getElementById('cinv-fallback-web');
+            if (fbBtn) fbBtn.onclick = () => launchExternalCompose(info.gmailWebUrl, 'Gmail');
+          } finally {
+            apiSendBtn.disabled = false;
+            apiSendBtn.textContent = 'Confirm & Send via Gmail';
+          }
+        };
+      }
+    }
+  );
+}
+
+function openInviteFriendsModal(prefill = { email: '', note: '' }) {
+  if (!state.user || !state.profile?.classId) {
+    toast('Join a class first to invite friends.', true);
+    return;
+  }
+
+  const info = buildInviteContent('', '');
+  openModal(
+    `Invite Friends to ${info.className}`,
+    `
+      <div class="stack-md">
+        <div class="invite-code-box">
+          <div class="row-between">
+            <div>
+              <div class="field-hint">Special Class Code</div>
+              <div class="mono" style="font-size:1.35rem;font-weight:800;color:var(--primary-dark);letter-spacing:.04em">${esc(info.classId)}</div>
+            </div>
+            <div class="row">
+              <button type="button" id="inv-copy-code" class="btn btn-sm btn-secondary">📋 Copy Code</button>
+              <button type="button" id="inv-copy-link" class="btn btn-sm btn-primary">🔗 Copy Join Link</button>
+            </div>
+          </div>
+          <div class="field-hint" style="margin-top:6px;word-break:break-all">Direct Link: <span class="mono">${esc(info.inviteUrl)}</span></div>
+        </div>
+
+        <form id="invite-friend-form" class="stack-sm">
+          <div class="field">
+            <label for="inv-email">Friend's Email Address</label>
+            <input id="inv-email" class="input" type="email" maxlength="254" value="${esc(prefill.email || '')}" placeholder="classmate@example.com" required>
+          </div>
+          <div class="field">
+            <label for="inv-note">Personal Note (Optional)</label>
+            <input id="inv-note" class="input" maxlength="240" value="${esc(prefill.note || '')}" placeholder="e.g., Join our study group for Friday's Math & Greek homework!">
+          </div>
+          <div id="inv-err" class="callout danger hidden" role="alert"></div>
+
+          <div class="row" style="margin-top:4px">
+            <button type="submit" id="inv-btn-gmail-api" class="gsi-material-button">
+              ${googleGIconSvg()}
+              <span>Send Email via Gmail</span>
+            </button>
+            <button type="button" id="inv-btn-gmail-web" class="btn btn-secondary">✉️ Open in Gmail</button>
+            <button type="button" id="inv-btn-mailto" class="btn btn-ghost">📧 Email App</button>
+          </div>
+          <span class="field-hint">Your friend receives the class code <strong class="mono">${esc(info.classId)}</strong> and a direct join link. When they sign in and join, their invite automatically updates to <strong>Joined Class</strong>.</span>
+        </form>
+
+        <div class="stack-sm">
+          <div class="row-between">
+            <h3 class="section-title" style="font-size:.96rem">Sent Invitations (Only Visible to You)</h3>
+            <span id="invite-sent-count" class="field-hint">${state.invitations.length} sent</span>
+          </div>
+          <div id="invite-sent-list" class="stack-sm"></div>
+        </div>
+      </div>
+    `,
+    () => {
+      renderSentInvitesInModal();
+
+      const validateInviteInputs = () => {
+        const errBox = document.getElementById('inv-err');
+        const email = document.getElementById('inv-email').value.trim().toLowerCase();
+        const note = document.getElementById('inv-note').value.trim();
+        errBox.classList.add('hidden');
+        if (!EMAIL_RE.test(email)) {
+          errBox.textContent = 'Please enter a valid email address for your friend.';
+          errBox.classList.remove('hidden');
+          document.getElementById('inv-email').focus();
+          return null;
+        }
+        return { email, note };
+      };
+
+      document.getElementById('inv-copy-code').onclick = () => copyTextSafe(info.classId, `Copied class code ${info.classId}!`);
+      document.getElementById('inv-copy-link').onclick = () => copyTextSafe(info.inviteUrl, 'Copied direct class invite link!');
+
+      document.getElementById('invite-friend-form').onsubmit = (e) => {
+        e.preventDefault();
+        const vals = validateInviteInputs();
+        if (!vals) return;
+        openConfirmGmailSendModal(vals.email, vals.note);
+      };
+
+      const quickExternalSend = async (mode) => {
+        const vals = validateInviteInputs();
+        if (!vals) return;
+        const payload = buildInviteContent(vals.email, vals.note);
+        try {
+          await recordInvitation(vals.email, vals.note, 'email_link');
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, 'invitations');
+          return;
+        }
+        const targetUrl = mode === 'gmail' ? payload.gmailWebUrl : payload.mailtoUrl;
+        window.open(targetUrl, '_blank', 'noopener,noreferrer');
+        document.getElementById('inv-email').value = '';
+        document.getElementById('inv-note').value = '';
+        toast(`Opened ${mode === 'gmail' ? 'Gmail' : 'your email app'} with your class invite for ${vals.email}!`);
+      };
+
+      document.getElementById('inv-btn-gmail-web').onclick = () => quickExternalSend('gmail');
+      document.getElementById('inv-btn-mailto').onclick = () => quickExternalSend('mailto');
+    }
+  );
+}
+
 function openOnlineModal() {
   openModal(
     `Classmates in ${state.profile?.classId || 'Your Class'}`,
     `<div class="stack-sm">
-      <div class="field-hint">Share class code <strong class="mono">${esc(state.profile?.classId || '')}</strong> so classmates can sign up and appear live here!</div>
+      <div class="row-between">
+        <div class="field-hint">Share class code <strong class="mono">${esc(state.profile?.classId || '')}</strong> so classmates can join!</div>
+        <button type="button" id="online-invite-btn" class="btn btn-sm btn-warm">✉️ Invite Friends</button>
+      </div>
       ${state.members.map((m) => {
         const online = isMemberOnline(m);
         return `
@@ -1594,7 +1948,11 @@ function openOnlineModal() {
           </div>
         `;
       }).join('')}
-    </div>`
+    </div>`,
+    () => {
+      const btn = document.getElementById('online-invite-btn');
+      if (btn) btn.onclick = () => openInviteFriendsModal();
+    }
   );
 }
 
@@ -1613,8 +1971,10 @@ onAuthStateChanged(auth, async (user) => {
   state.messages = [];
   state.docs = [];
   state.boards = [];
+  state.invitations = [];
 
   if (!user) {
+    clearAccessToken();
     renderAll();
     return;
   }
@@ -1664,6 +2024,8 @@ document.getElementById('btn-menu-toggle').onclick = openDrawer;
 document.getElementById('drawer-backdrop').onclick = closeDrawer;
 document.getElementById('btn-sb-signin').onclick = ensureSignedIn;
 document.getElementById('btn-top-signin').onclick = ensureSignedIn;
+document.getElementById('btn-top-invite').onclick = () => openInviteFriendsModal();
+document.getElementById('btn-sb-invite').onclick = () => { closeDrawer(); openInviteFriendsModal(); };
 document.getElementById('btn-top-class').onclick = () => openClassAndProfileModal('join');
 document.getElementById('btn-edit-profile').onclick = () => openClassAndProfileModal('profile');
 document.getElementById('btn-top-upload').onclick = openUploadAssignmentModal;
@@ -1672,6 +2034,7 @@ document.getElementById('btn-online-pill').onclick = openOnlineModal;
 document.getElementById('modal-close').onclick = closeModal;
 document.getElementById('modal-backdrop').onclick = (e) => { if (e.target.id === 'modal-backdrop') closeModal(); };
 document.getElementById('btn-signout').onclick = async () => {
+  clearAccessToken();
   await touchPresence(false);
   await signOutUser();
   toast('Signed out.');
