@@ -1,0 +1,1686 @@
+import { onAuthStateChanged } from 'firebase/auth';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDocFromServer,
+  onSnapshot,
+  query,
+  updateDoc,
+  where
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  OperationType,
+  handleFirestoreError,
+  getStandaloneUrl,
+  isEmbeddedPreview,
+  signInWithGoogle,
+  signOutUser
+} from './firebase.js';
+
+const SUBJECTS = ['Greek', 'Math', 'History', 'ELA', 'Science', 'Technology'];
+const CHANNELS = ['All Class', ...SUBJECTS];
+const PRESET_COLORS = ['#0D7377', '#2563EB', '#4F46E5', '#D97706', '#059669', '#E0523D'];
+
+const VIEW_META = {
+  calendar: ['Shared Assignment Calendar', 'Upload assignments or pull from classroom feeds across Greek, Math, History, ELA, Science, and Technology'],
+  chat: ['Class Chat', 'Real-time class channels with live online classmates'],
+  docs: ['Shared Documents', 'Collaborate together on shared class notes and study guides'],
+  whiteboard: ['Collaborative Whiteboard', 'Sketch models, diagrams, and flowcharts live with classmates']
+};
+
+const state = {
+  user: null,
+  profile: null,
+  classroom: null,
+  members: [],
+  assignments: [],
+  messages: [],
+  docs: [],
+  boards: [],
+  unsubs: [],
+  heartbeatId: null,
+  view: 'calendar',
+  ui: {
+    calMode: 'calendar',
+    calSubject: 'All',
+    calSource: 'All',
+    activeChannel: 'All Class',
+    activeDocId: null,
+    docSubject: 'All',
+    showDocHistory: false,
+    activeBoardId: null,
+    wbTool: 'pen',
+    wbColor: '#2563EB',
+    wbSize: 4
+  }
+};
+
+function esc(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function initials(name) {
+  const parts = String(name || 'ST').trim().split(/\s+/);
+  return ((parts[0]?.[0] || 'S') + (parts[1]?.[0] || parts[0]?.[1] || '')).toUpperCase();
+}
+
+function subjectPill(subj) {
+  return `<span class="subject-pill"><span class="subject-dot subj-${esc(subj)}"></span>${esc(subj)}</span>`;
+}
+
+function avatarHtml(person, sizeCls = '') {
+  const cls = `avatar${sizeCls ? ' ' + sizeCls : ''}`;
+  const url = person?.avatarUrl || person?.authorAvatar || '';
+  const name = person?.displayName || person?.authorName || person?.name || 'Student';
+  const color = person?.avatarColor || person?.authorColor || '#0D7377';
+  if (url) {
+    return `<div class="${cls}"><img src="${esc(url)}" alt="${esc(name)} avatar"></div>`;
+  }
+  return `<div class="${cls}" style="background:${esc(color)}">${esc(initials(name))}</div>`;
+}
+
+function isMemberOnline(m) {
+  if (!m) return false;
+  if (state.user && m.uid === state.user.uid) return true;
+  return Boolean(m.isOnline) && (Date.now() - Number(m.lastSeen || 0) < 180000);
+}
+
+function formatTime(ts) {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function renderSafeDoc(container, raw) {
+  container.textContent = '';
+  let ul = null;
+  function appendInline(parent, text) {
+    text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).forEach((part) => {
+      if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+        const strong = document.createElement('strong');
+        strong.textContent = part.slice(2, -2);
+        parent.appendChild(strong);
+      } else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+        const code = document.createElement('code');
+        code.className = 'mono';
+        code.style.background = '#E2E8F0';
+        code.style.padding = '1px 5px';
+        code.style.borderRadius = '4px';
+        code.textContent = part.slice(1, -1);
+        parent.appendChild(code);
+      } else {
+        parent.appendChild(document.createTextNode(part));
+      }
+    });
+  }
+  String(raw || '').split('\n').forEach((rawLine) => {
+    const line = rawLine.trim();
+    if (!line) { ul = null; return; }
+    if (line.startsWith('## ')) {
+      ul = null;
+      const h = document.createElement('h4');
+      h.style.margin = '12px 0 6px';
+      h.style.fontSize = '1rem';
+      h.textContent = line.slice(3);
+      container.appendChild(h);
+    } else if (line.startsWith('- ')) {
+      if (!ul) {
+        ul = document.createElement('ul');
+        ul.style.margin = '4px 0 10px';
+        ul.style.paddingLeft = '20px';
+        container.appendChild(ul);
+      }
+      const li = document.createElement('li');
+      li.style.marginBottom = '4px';
+      appendInline(li, line.slice(2));
+      ul.appendChild(li);
+    } else {
+      ul = null;
+      const p = document.createElement('p');
+      p.style.margin = '0 0 8px';
+      appendInline(p, line);
+      container.appendChild(p);
+    }
+  });
+}
+
+function resizeAvatarFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read selected image file.'));
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Please choose a valid PNG, JPG, or WebP image.'));
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const size = 128;
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        const minSide = Math.min(img.width, img.height);
+        const sx = (img.width - minSide) / 2;
+        const sy = (img.height - minSide) / 2;
+        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+        resolve(canvas.toDataURL('image/jpeg', 0.82));
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function toast(msg, warn = false) {
+  const el = document.createElement('div');
+  el.className = `toast${warn ? ' warn' : ''}`;
+  el.textContent = msg;
+  document.getElementById('toast-region').appendChild(el);
+  setTimeout(() => el.remove(), 3800);
+}
+
+function showAuthBanner(message, showBrowserLink = false) {
+  const banner = document.getElementById('auth-error-banner');
+  if (!message) {
+    banner.classList.add('hidden');
+    banner.textContent = '';
+    return;
+  }
+  banner.textContent = '';
+  const span = document.createElement('span');
+  span.textContent = message + ' ';
+  banner.appendChild(span);
+  if (showBrowserLink || isEmbeddedPreview()) {
+    const a = document.createElement('a');
+    a.href = getStandaloneUrl();
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.style.fontWeight = '700';
+    a.style.color = 'inherit';
+    a.textContent = 'Open in Browser to Sign In →';
+    banner.appendChild(a);
+  }
+  banner.classList.remove('hidden');
+}
+
+function openModal(title, html, onMount) {
+  document.getElementById('modal-title').textContent = title;
+  const body = document.getElementById('modal-body');
+  body.innerHTML = html;
+  document.getElementById('modal-backdrop').classList.remove('hidden');
+  if (onMount) onMount(body);
+}
+
+function closeModal() {
+  document.getElementById('modal-backdrop').classList.add('hidden');
+  document.getElementById('modal-body').textContent = '';
+}
+
+function openDrawer() {
+  document.getElementById('sidebar').classList.add('open');
+  document.getElementById('drawer-backdrop').classList.add('open');
+}
+
+function closeDrawer() {
+  document.getElementById('sidebar').classList.remove('open');
+  document.getElementById('drawer-backdrop').classList.remove('open');
+}
+
+async function apiFetch(url, options = {}) {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Please sign in with Google first.');
+  const token = await user.getIdToken();
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+      ...(options.headers || {})
+    }
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+async function ensureSignedIn() {
+  if (auth.currentUser) return auth.currentUser;
+  try {
+    showAuthBanner('');
+    const user = await signInWithGoogle();
+    return user;
+  } catch (err) {
+    showAuthBanner(err.message || 'Sign-in failed.', Boolean(err.showBrowserLink));
+    return null;
+  }
+}
+
+function clearSubscriptions() {
+  state.unsubs.forEach((fn) => { try { fn(); } catch {} });
+  state.unsubs = [];
+  if (state.heartbeatId) {
+    clearInterval(state.heartbeatId);
+    state.heartbeatId = null;
+  }
+}
+
+async function touchPresence(online = true) {
+  if (!state.user || !state.profile?.classId) return;
+  try {
+    await updateDoc(doc(db, 'users', state.user.uid), {
+      isOnline: online,
+      lastSeen: Date.now(),
+      updatedAt: Date.now()
+    });
+  } catch (err) {
+    console.warn('Presence heartbeat skipped:', err?.message || err);
+  }
+}
+
+function attachClassSubscriptions(classId) {
+  clearSubscriptions();
+  if (!state.user || !classId) return;
+
+  const classRef = doc(db, 'classes', classId);
+  state.unsubs.push(onSnapshot(
+    classRef,
+    (snap) => {
+      state.classroom = snap.exists() ? snap.data() : { classId, name: classId };
+      renderChrome();
+    },
+    (err) => handleFirestoreError(err, OperationType.GET, `classes/${classId}`)
+  ));
+
+  state.unsubs.push(onSnapshot(
+    query(collection(db, 'users'), where('classId', '==', classId)),
+    (snap) => {
+      state.members = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => Number(isMemberOnline(b)) - Number(isMemberOnline(a)) || (a.displayName || '').localeCompare(b.displayName || ''));
+      renderChrome();
+      if (state.view === 'chat') renderActiveView();
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+  ));
+
+  state.unsubs.push(onSnapshot(
+    query(collection(db, 'assignments'), where('classId', '==', classId)),
+    (snap) => {
+      state.assignments = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => String(a.dueDate || '').localeCompare(String(b.dueDate || '')));
+      renderChrome();
+      if (state.view === 'calendar') renderActiveView();
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'assignments')
+  ));
+
+  state.unsubs.push(onSnapshot(
+    query(collection(db, 'messages'), where('classId', '==', classId)),
+    (snap) => {
+      state.messages = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+      renderChrome();
+      if (state.view === 'chat') renderActiveView();
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'messages')
+  ));
+
+  state.unsubs.push(onSnapshot(
+    query(collection(db, 'documents'), where('classId', '==', classId)),
+    (snap) => {
+      state.docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+      if (!state.ui.activeDocId && state.docs[0]) state.ui.activeDocId = state.docs[0].id;
+      renderChrome();
+      if (state.view === 'docs') {
+        const activeTextarea = document.activeElement?.id === 'doc-body-input' || document.activeElement?.id === 'doc-title-input';
+        if (!activeTextarea) renderActiveView();
+      }
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'documents')
+  ));
+
+  state.unsubs.push(onSnapshot(
+    query(collection(db, 'whiteboards'), where('classId', '==', classId)),
+    (snap) => {
+      state.boards = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+      if (!state.ui.activeBoardId && state.boards[0]) state.ui.activeBoardId = state.boards[0].id;
+      if (state.view === 'whiteboard') renderActiveView();
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'whiteboards')
+  ));
+
+  touchPresence(true);
+  state.heartbeatId = setInterval(() => touchPresence(true), 45000);
+}
+
+function renderChrome() {
+  const signedIn = Boolean(state.user);
+  const hasClass = Boolean(state.profile?.classId);
+
+  document.getElementById('sb-auth-signed-out').classList.toggle('hidden', signedIn);
+  document.getElementById('sb-auth-signed-in').classList.toggle('hidden', !signedIn);
+  document.getElementById('btn-top-signin').classList.toggle('hidden', signedIn);
+  document.getElementById('btn-top-class').classList.toggle('hidden', !signedIn);
+  document.getElementById('btn-top-upload').classList.toggle('hidden', !hasClass);
+  document.getElementById('btn-top-api').classList.toggle('hidden', !hasClass);
+  document.getElementById('btn-online-pill').classList.toggle('hidden', !hasClass);
+
+  if (isEmbeddedPreview()) {
+    document.getElementById('sb-iframe-fallback').classList.remove('hidden');
+    document.getElementById('sb-open-browser-link').href = getStandaloneUrl();
+  }
+
+  const classLabel = state.classroom?.name
+    ? `${state.classroom.name} · ${state.profile.classId}`
+    : state.profile?.classId
+      ? `Class ${state.profile.classId}`
+      : 'Join with Class Code';
+  document.getElementById('sb-class-label').textContent = classLabel;
+
+  document.getElementById('badge-asg-count').textContent = String(state.assignments.length);
+  document.getElementById('badge-chat-count').textContent = String(state.messages.length);
+  document.getElementById('badge-doc-count').textContent = String(state.docs.length);
+
+  if (signedIn) {
+    const displayName = state.profile?.displayName || state.user.displayName || 'Student';
+    const statusText = state.profile?.statusText || 'Online';
+    const avatarUrl = state.profile?.avatarUrl || state.user.photoURL || '';
+    const avatarColor = state.profile?.avatarColor || '#0D7377';
+
+    document.getElementById('sb-user-name').textContent = displayName;
+    document.getElementById('sb-user-status').textContent = statusText;
+    const sbAv = document.getElementById('sb-user-avatar');
+    sbAv.style.background = avatarColor;
+    sbAv.innerHTML = avatarUrl ? `<img src="${esc(avatarUrl)}" alt="Your avatar">` : esc(initials(displayName));
+  }
+
+  const onlineMembers = state.members.filter(isMemberOnline);
+  document.getElementById('sb-online-count').textContent = `${onlineMembers.length} online`;
+  document.getElementById('top-online-label').textContent = `${onlineMembers.length} online`;
+
+  const onlineList = document.getElementById('sidebar-online-list');
+  if (!hasClass) {
+    onlineList.innerHTML = '<div class="online-empty">Sign in and enter a class code to see classmates online.</div>';
+  } else if (!state.members.length) {
+    onlineList.innerHTML = '<div class="online-empty">Share your class code to invite classmates!</div>';
+  } else {
+    onlineList.innerHTML = state.members.map((m) => {
+      const online = isMemberOnline(m);
+      const isMe = state.user && m.uid === state.user.uid;
+      return `
+        <div class="online-person">
+          <div class="avatar-wrap">
+            ${avatarHtml(m, 'sm')}
+            <span class="presence-dot ${online ? '' : 'offline'}"></span>
+          </div>
+          <div style="min-width:0">
+            <div class="ellipsis" style="font-weight:600">${esc(m.displayName)}${isMe ? ' (You)' : ''}</div>
+            <div class="ellipsis" style="font-size:.7rem;color:var(--on-dark-muted)">${esc(online ? (m.statusText || 'Online') : 'Offline')}</div>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  const footerHint = document.getElementById('footer-class-hint');
+  footerHint.textContent = hasClass
+    ? `Active Class Code: ${state.profile.classId} — share this code so classmates can join!`
+    : 'Sign in with Google and enter a special class code (try OAK-7B-2026) to start collaborating.';
+}
+
+function navigate(view) {
+  state.view = view;
+  closeDrawer();
+  renderAll();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function renderAll() {
+  const meta = VIEW_META[state.view] || VIEW_META.calendar;
+  document.getElementById('topbar-title').textContent = meta[0];
+  document.getElementById('topbar-sub').textContent = meta[1];
+  document.querySelectorAll('.nav-btn[data-view], .mobile-nav-btn[data-view]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === state.view);
+  });
+  renderChrome();
+  renderActiveView();
+}
+
+function renderSignedOutWelcome() {
+  const main = document.getElementById('app-main');
+  main.innerHTML = `
+    <div class="stack-md">
+      <section class="hero-banner">
+        <div>
+          <h2>Collaborate with Your Class in One Organized Space</h2>
+          <p>Share homework deadlines across Greek, Math, History, ELA, Science, and Technology—upload assignments or sync from classroom feeds, chat live with online classmates, edit shared study docs, and draw together on the whiteboard.</p>
+        </div>
+        <div class="row">
+          <button type="button" id="hero-signin-btn" class="btn btn-on-dark">Sign in with Google to Join a Class →</button>
+        </div>
+      </section>
+
+      <div class="grid-3">
+        <article class="card">
+          <h3 class="section-title" style="margin-bottom:6px">📅 Shared Class Calendar</h3>
+          <p class="field-hint">Track homework across all 6 subjects. Students can upload assignments directly or pull updates from classroom APIs.</p>
+          <div class="row" style="margin-top:10px">${SUBJECTS.map(subjectPill).join('')}</div>
+        </article>
+        <article class="card">
+          <h3 class="section-title" style="margin-bottom:6px">💬 Live Class Chat &amp; Presence</h3>
+          <p class="field-hint">See which classmates are online right now with their custom uploaded avatars, and talk in subject channels.</p>
+        </article>
+        <article class="card">
+          <h3 class="section-title" style="margin-bottom:6px">📝 Shared Docs &amp; 🎨 Whiteboard</h3>
+          <p class="field-hint">Co-edit formatted study notes and sketch fraction bars, science webs, or technology flowcharts together in real time.</p>
+        </article>
+      </div>
+    </div>
+  `;
+  document.getElementById('hero-signin-btn').onclick = () => ensureSignedIn();
+}
+
+function renderNeedsClassSetup() {
+  const main = document.getElementById('app-main');
+  const defaultName = state.user?.displayName || 'Student';
+  main.innerHTML = `
+    <div class="stack-md" style="max-width:760px;margin:0 auto">
+      <section class="card card-featured">
+        <h2 class="section-title" style="font-size:1.3rem;margin-bottom:6px">Welcome, ${esc(defaultName)}! Join or Create Your Class</h2>
+        <p class="field-hint" style="margin-bottom:14px">Enter your class's special join code (try <strong>OAK-7B-2026</strong> to explore Class 7B right away) or create a brand-new class code to share with classmates. You can also upload your avatar photo!</p>
+        <button type="button" id="btn-open-class-setup" class="btn btn-primary">🔑 Enter Class Code &amp; Upload Avatar</button>
+      </section>
+    </div>
+  `;
+  document.getElementById('btn-open-class-setup').onclick = () => openClassAndProfileModal('join');
+}
+
+function renderActiveView() {
+  if (!state.user) {
+    renderSignedOutWelcome();
+    return;
+  }
+  if (!state.profile?.classId) {
+    renderNeedsClassSetup();
+    return;
+  }
+  if (state.view === 'calendar') renderCalendarView();
+  else if (state.view === 'chat') renderChatView();
+  else if (state.view === 'docs') renderDocsView();
+  else if (state.view === 'whiteboard') renderWhiteboardView();
+}
+
+/* ================= CLASS CODE SIGNUP & AVATAR UPLOAD MODAL ================= */
+function openClassAndProfileModal(initialTab = 'join') {
+  const p = state.profile || {};
+  const u = state.user || {};
+  let activeTab = initialTab;
+  let pendingAvatar = p.avatarUrl || u.photoURL || '';
+  let pendingColor = p.avatarColor || '#0D7377';
+
+  openModal(
+    p.classId ? 'Your Profile, Avatar & Class Code' : 'Join or Create a Class',
+    `
+      <div class="stack-md">
+        <div class="tabs">
+          <button type="button" class="tab-btn ${activeTab === 'join' ? 'active' : ''}" data-ptab="join">🔑 Join by Class Code</button>
+          <button type="button" class="tab-btn ${activeTab === 'create' ? 'active' : ''}" data-ptab="create">✨ Create New Class</button>
+          ${p.classId ? `<button type="button" class="tab-btn ${activeTab === 'profile' ? 'active' : ''}" data-ptab="profile">👤 Edit Profile / Avatar</button>` : ''}
+        </div>
+
+        <form id="profile-class-form" class="stack-sm">
+          <div class="field">
+            <label for="pf-name">Display Name (visible to classmates)</label>
+            <input id="pf-name" class="input" maxlength="40" value="${esc(p.displayName || u.displayName || '')}" placeholder="e.g., Nora P." required>
+          </div>
+
+          <div class="field">
+            <label>Your Avatar Photo</label>
+            <div class="avatar-picker-row">
+              <div id="pf-av-preview" class="avatar lg"></div>
+              <div class="stack-sm" style="flex:1">
+                <div class="row">
+                  <label for="pf-av-file" class="btn btn-sm btn-secondary" style="cursor:pointer">📷 Upload Photo</label>
+                  <input id="pf-av-file" type="file" accept="image/*" class="sr-only">
+                  <button type="button" id="pf-av-clear" class="btn btn-sm btn-ghost">Use Initials</button>
+                </div>
+                <div class="row" id="pf-colors">${PRESET_COLORS.map((c) => `<button type="button" class="preset-avatar-btn" data-pcol="${c}" style="background:${c}" aria-label="Color ${c}">●</button>`).join('')}</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="pf-status">Online Status</label>
+            <select id="pf-status" class="select">
+              ${['Online — Ready to collaborate', 'Working on Math homework', 'Studying Greek vocab', 'Writing ELA draft', 'Science lab prep', 'Building Tech project'].map((st) =>
+                `<option value="${esc(st)}" ${p.statusText === st ? 'selected' : ''}>${esc(st)}</option>`
+              ).join('')}
+            </select>
+          </div>
+
+          <div id="pf-join-fields" class="field ${activeTab !== 'join' ? 'hidden' : ''}">
+            <label for="pf-join-code">Special Class Code</label>
+            <input id="pf-join-code" class="input mono" maxlength="20" value="${esc(p.classId || 'OAK-7B-2026')}" placeholder="e.g., OAK-7B-2026">
+            <span class="field-hint">Use <strong>OAK-7B-2026</strong> for the starter Class 7B workspace, or enter a code shared by a classmate.</span>
+          </div>
+
+          <div id="pf-create-fields" class="stack-sm ${activeTab !== 'create' ? 'hidden' : ''}">
+            <div class="field">
+              <label for="pf-new-name">Class Name</label>
+              <input id="pf-new-name" class="input" maxlength="60" placeholder="e.g., Grade 7 Homeroom B">
+            </div>
+            <div class="field">
+              <label for="pf-new-code">Custom Class Code (optional)</label>
+              <input id="pf-new-code" class="input mono" maxlength="20" placeholder="Leave blank to auto-generate (e.g., ROOM-7B-2026)">
+            </div>
+          </div>
+
+          <div id="pf-error" class="callout danger hidden"></div>
+          <div class="row-between" style="margin-top:6px">
+            <button type="button" id="pf-cancel" class="btn btn-secondary">Cancel</button>
+            <button type="submit" id="pf-submit" class="btn btn-primary">Save &amp; Continue</button>
+          </div>
+        </form>
+      </div>
+    `,
+    () => {
+      const syncPreview = () => {
+        const el = document.getElementById('pf-av-preview');
+        const nm = document.getElementById('pf-name').value.trim() || 'ST';
+        el.style.background = pendingColor;
+        el.innerHTML = pendingAvatar ? `<img src="${esc(pendingAvatar)}" alt="Avatar preview">` : esc(initials(nm));
+        document.querySelectorAll('[data-pcol]').forEach((b) => b.classList.toggle('active', !pendingAvatar && b.dataset.pcol === pendingColor));
+      };
+      syncPreview();
+
+      document.querySelectorAll('[data-ptab]').forEach((btn) => {
+        btn.onclick = () => {
+          activeTab = btn.dataset.ptab;
+          document.querySelectorAll('[data-ptab]').forEach((b) => b.classList.toggle('active', b.dataset.ptab === activeTab));
+          document.getElementById('pf-join-fields').classList.toggle('hidden', activeTab !== 'join');
+          document.getElementById('pf-create-fields').classList.toggle('hidden', activeTab !== 'create');
+        };
+      });
+
+      document.getElementById('pf-name').oninput = syncPreview;
+      document.getElementById('pf-av-clear').onclick = () => { pendingAvatar = ''; syncPreview(); };
+      document.querySelectorAll('[data-pcol]').forEach((b) => {
+        b.onclick = () => { pendingColor = b.dataset.pcol; pendingAvatar = ''; syncPreview(); };
+      });
+      document.getElementById('pf-av-file').onchange = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+          pendingAvatar = await resizeAvatarFile(file);
+          syncPreview();
+          toast('Avatar photo ready to save!');
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+
+      document.getElementById('pf-cancel').onclick = closeModal;
+      document.getElementById('profile-class-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const errBox = document.getElementById('pf-error');
+        const submitBtn = document.getElementById('pf-submit');
+        errBox.classList.add('hidden');
+
+        const displayName = document.getElementById('pf-name').value.trim();
+        const statusText = document.getElementById('pf-status').value;
+        if (!displayName) return;
+
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Saving...';
+
+        try {
+          if (activeTab === 'profile' && state.profile?.classId) {
+            await updateDoc(doc(db, 'users', state.user.uid), {
+              displayName,
+              avatarUrl: pendingAvatar,
+              avatarColor: pendingColor,
+              statusText,
+              isOnline: true,
+              lastSeen: Date.now(),
+              updatedAt: Date.now()
+            });
+            closeModal();
+            toast('Profile & avatar updated!');
+          } else if (activeTab === 'create') {
+            const className = document.getElementById('pf-new-name').value.trim();
+            const classCode = document.getElementById('pf-new-code').value.trim().toUpperCase();
+            const res = await apiFetch('/api/classes/create', {
+              method: 'POST',
+              body: JSON.stringify({ className, classCode, displayName, avatarUrl: pendingAvatar, avatarColor: pendingColor, statusText })
+            });
+            closeModal();
+            toast(`Created class ${res.classId}! Share this code with classmates.`);
+          } else {
+            const classCode = document.getElementById('pf-join-code').value.trim().toUpperCase();
+            const res = await apiFetch('/api/classes/join', {
+              method: 'POST',
+              body: JSON.stringify({ classCode, displayName, avatarUrl: pendingAvatar, avatarColor: pendingColor, statusText })
+            });
+            closeModal();
+            toast(`Joined ${res.name} (${res.classId})!`);
+          }
+        } catch (err) {
+          errBox.textContent = err.message || 'Could not save profile.';
+          errBox.classList.remove('hidden');
+        } finally {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Save & Continue';
+        }
+      };
+    }
+  );
+}
+
+/* ================= 1. SHARED CALENDAR VIEW ================= */
+function getCalendarWindowDates() {
+  const today = new Date();
+  const start = new Date(today);
+  start.setDate(today.getDate() - today.getDay());
+  const days = [];
+  for (let i = 0; i < 14; i++) {
+    const d = new Date(start);
+    d.setDate(start.getDate() + i);
+    const iso = d.toISOString().slice(0, 10);
+    const label = d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' });
+    days.push({ iso, label, isToday: iso === today.toISOString().slice(0, 10) });
+  }
+  return days;
+}
+
+function renderCalendarView() {
+  const completedSet = new Set(state.profile?.completedAssignmentIds || []);
+  const filtered = state.assignments.filter((a) => {
+    const okSubj = state.ui.calSubject === 'All' || a.subject === state.ui.calSubject;
+    const okSrc = state.ui.calSource === 'All' || a.sourceType === state.ui.calSource;
+    return okSubj && okSrc;
+  });
+
+  const days = getCalendarWindowDates();
+  const calHtml = `
+    <div class="calendar-grid">
+      ${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => `<div class="cal-day-header">${d}</div>`).join('')}
+      ${days.map((d) => {
+        const items = filtered.filter((a) => a.dueDate === d.iso);
+        return `
+          <div class="cal-cell ${d.isToday ? 'today' : ''}">
+            <div class="cal-date">${esc(d.label)}${d.isToday ? ' · Today' : ''}</div>
+            ${items.map((a) => `
+              <button type="button" class="cal-event s-${esc(a.subject)}" data-open-asg="${esc(a.id)}" title="${esc(a.title)}">
+                ${completedSet.has(a.id) ? '✓ ' : ''}<strong>${esc(a.subject)}:</strong> ${esc(a.title.length > 26 ? a.title.slice(0, 24) + '…' : a.title)}
+              </button>
+            `).join('')}
+          </div>
+        `;
+      }).join('')}
+    </div>
+  `;
+
+  const listHtml = filtered.length
+    ? `<div class="stack-sm">${filtered.map((a) => {
+        const done = completedSet.has(a.id);
+        return `
+          <article class="item-card clickable ${done ? 'completed' : ''}" data-open-asg="${esc(a.id)}">
+            <div class="row-between" style="margin-bottom:6px">
+              <div class="row">
+                ${subjectPill(a.subject)}
+                <span class="source-pill ${a.sourceType === 'api' ? 'api' : 'upload'}">${a.sourceType === 'api' ? '⚡ ' : '📤 '}${esc(a.sourceLabel)}</span>
+                ${done ? '<span class="source-pill done">✓ Done</span>' : ''}
+              </div>
+              <span class="mono field-hint">Due ${esc(a.dueDate)}</span>
+            </div>
+            <div class="row-between">
+              <div><strong>${esc(a.title)}</strong><div class="field-hint" style="margin-top:2px">${esc(a.details)}</div></div>
+              <span class="btn btn-sm btn-secondary">Open →</span>
+            </div>
+          </article>
+        `;
+      }).join('')}</div>`
+    : '<div class="callout">No assignments match those filters yet. Upload one or pull from a classroom API!</div>';
+
+  const main = document.getElementById('app-main');
+  main.innerHTML = `
+    <div class="stack-md">
+      <section class="card card-featured">
+        <div class="row-between" style="margin-bottom:12px">
+          <div class="row">
+            <button type="button" class="btn btn-sm ${state.ui.calMode === 'calendar' ? 'btn-primary' : 'btn-secondary'}" data-cm="calendar">📅 Calendar View</button>
+            <button type="button" class="btn btn-sm ${state.ui.calMode === 'list' ? 'btn-primary' : 'btn-secondary'}" data-cm="list">📋 List View</button>
+          </div>
+          <div class="row">
+            <button type="button" class="chip ${state.ui.calSource === 'All' ? 'active' : ''}" data-csrc="All">All Sources</button>
+            <button type="button" class="chip ${state.ui.calSource === 'upload' ? 'active' : ''}" data-csrc="upload">📤 Student Uploads</button>
+            <button type="button" class="chip ${state.ui.calSource === 'api' ? 'active' : ''}" data-csrc="api">⚡ Pulled via API</button>
+          </div>
+        </div>
+        <div class="chip-bar" role="group" aria-label="Filter by subject">
+          ${['All', ...SUBJECTS].map((sub) => `
+            <button type="button" class="chip ${state.ui.calSubject === sub ? 'active' : ''}" data-csub="${sub}">
+              ${sub !== 'All' ? `<span class="subject-dot subj-${sub}"></span>` : ''}${sub}
+            </button>
+          `).join('')}
+        </div>
+      </section>
+      <section class="card">${state.ui.calMode === 'calendar' ? calHtml : listHtml}</section>
+    </div>
+  `;
+
+  main.querySelectorAll('[data-cm]').forEach((b) => { b.onclick = () => { state.ui.calMode = b.dataset.cm; renderActiveView(); }; });
+  main.querySelectorAll('[data-csub]').forEach((b) => { b.onclick = () => { state.ui.calSubject = b.dataset.csub; renderActiveView(); }; });
+  main.querySelectorAll('[data-csrc]').forEach((b) => { b.onclick = () => { state.ui.calSource = b.dataset.csrc; renderActiveView(); }; });
+  main.querySelectorAll('[data-open-asg]').forEach((el) => { el.onclick = () => openAssignmentDetailModal(el.dataset.openAsg); });
+}
+
+function openUploadAssignmentModal() {
+  const defaultDue = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
+  openModal(
+    'Upload Assignment to Class Calendar',
+    `
+      <form id="up-asg-form" class="stack-sm">
+        <div class="grid-2">
+          <div class="field"><label for="ua-subj">Subject</label><select id="ua-subj" class="select">${SUBJECTS.map((s) => `<option>${s}</option>`).join('')}</select></div>
+          <div class="field"><label for="ua-due">Due Date</label><input id="ua-due" class="input" type="date" value="${defaultDue}" required></div>
+        </div>
+        <div class="field"><label for="ua-title">Assignment Title</label><input id="ua-title" class="input" maxlength="120" placeholder="e.g., Greek Verb Practice Sheet #4" required></div>
+        <div class="field"><label for="ua-file">Attach Worksheet File Metadata (Optional)</label><input id="ua-file" class="input" type="file"></div>
+        <div class="field"><label for="ua-details">Instructions / Notes for Classmates</label><textarea id="ua-details" class="textarea" maxlength="1200" placeholder="Pages, questions, or helpful notes..." required></textarea></div>
+        <div class="row-between">
+          <button type="button" class="btn btn-secondary" id="ua-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="ua-submit">Upload to Calendar</button>
+        </div>
+      </form>
+    `,
+    () => {
+      document.getElementById('ua-cancel').onclick = closeModal;
+      document.getElementById('up-asg-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const user = await ensureSignedIn();
+        if (!user || !state.profile?.classId) return;
+        const f = document.getElementById('ua-file').files?.[0];
+        const btn = document.getElementById('ua-submit');
+        btn.disabled = true;
+        try {
+          await addDoc(collection(db, 'assignments'), {
+            classId: state.profile.classId,
+            ownerId: user.uid,
+            subject: document.getElementById('ua-subj').value,
+            title: document.getElementById('ua-title').value.trim(),
+            dueDate: document.getElementById('ua-due').value,
+            details: document.getElementById('ua-details').value.trim(),
+            sourceType: 'upload',
+            sourceLabel: `Uploaded by ${state.profile.displayName}`,
+            fileName: f ? f.name.slice(0, 120) : '',
+            fileSizeKb: f ? Math.max(1, Math.round(f.size / 1024)) : 0,
+            docId: '',
+            createdAt: Date.now()
+          });
+          closeModal();
+          toast('Assignment uploaded to your class calendar!');
+          navigate('calendar');
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, 'assignments');
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    }
+  );
+}
+
+function openApiPullModal() {
+  openModal(
+    'Pull Assignments via Classroom API',
+    `
+      <form id="api-pull-form" class="stack-sm">
+        <div class="callout info">Sync assignments directly into <strong>${esc(state.profile.classId)}</strong> from a classroom connector or a public JSON assignment feed URL.</div>
+        <div class="field">
+          <label for="api-provider">Source Connector</label>
+          <select id="api-provider" class="select">
+            <option value="Google Classroom API">Google Classroom API</option>
+            <option value="Canvas LMS API">Canvas LMS API</option>
+            <option value="School LMS API">School LMS API</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="api-url">Optional Custom JSON Feed URL (https://)</label>
+          <input id="api-url" class="input" type="url" placeholder="Leave blank to pull built-in class assignments">
+          <span class="field-hint">Expected JSON format: array of <code>{ subject, title, dueDate, details }</code> objects.</span>
+        </div>
+        <div id="api-err" class="callout danger hidden"></div>
+        <div class="row-between">
+          <button type="button" class="btn btn-secondary" id="api-cancel">Cancel</button>
+          <button type="submit" class="btn btn-blue" id="api-go">🔄 Pull Assignments Now</button>
+        </div>
+      </form>
+    `,
+    () => {
+      document.getElementById('api-cancel').onclick = closeModal;
+      document.getElementById('api-pull-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById('api-err');
+        const btn = document.getElementById('api-go');
+        errEl.classList.add('hidden');
+        btn.disabled = true;
+        btn.textContent = 'Syncing...';
+        try {
+          const data = await apiFetch(`/api/classes/${encodeURIComponent(state.profile.classId)}/pull-assignments`, {
+            method: 'POST',
+            body: JSON.stringify({
+              provider: document.getElementById('api-provider').value,
+              feedUrl: document.getElementById('api-url').value.trim()
+            })
+          });
+          closeModal();
+          toast(data.message || 'Assignments synced!');
+          navigate('calendar');
+        } catch (err) {
+          errEl.textContent = err.message;
+          errEl.classList.remove('hidden');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '🔄 Pull Assignments Now';
+        }
+      };
+    }
+  );
+}
+
+function openAssignmentDetailModal(asgId) {
+  const asg = state.assignments.find((x) => x.id === asgId);
+  if (!asg) return;
+  const completed = new Set(state.profile?.completedAssignmentIds || []);
+  const isDone = completed.has(asg.id);
+  const isOwner = state.user && asg.ownerId === state.user.uid;
+
+  openModal(
+    asg.title,
+    `
+      <div class="stack-md">
+        <div class="row">
+          ${subjectPill(asg.subject)}
+          <span class="source-pill ${asg.sourceType === 'api' ? 'api' : 'upload'}">${asg.sourceType === 'api' ? '⚡ ' : '📤 '}${esc(asg.sourceLabel)}</span>
+          <span class="mono field-hint">Due ${esc(asg.dueDate)}</span>
+        </div>
+        <div class="item-card" style="background:#F8FAFC">${esc(asg.details)}</div>
+        ${asg.fileName ? `<div class="field-hint">📎 ${esc(asg.fileName)}${asg.fileSizeKb ? ` (${asg.fileSizeKb} KB)` : ''}</div>` : ''}
+        <div class="row">
+          <button type="button" class="btn btn-sm ${isDone ? 'btn-secondary' : 'btn-primary'}" id="ad-done">${isDone ? '✓ Completed (My Tracker)' : 'Mark My Work Complete'}</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="ad-doc">📝 Open / Create Shared Doc</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="ad-wb">🎨 Whiteboard Together</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="ad-chat">💬 Chat in #${esc(asg.subject)}</button>
+          ${isOwner ? '<button type="button" class="btn btn-sm btn-danger" id="ad-del" style="margin-left:auto">Delete</button>' : ''}
+        </div>
+      </div>
+    `,
+    () => {
+      document.getElementById('ad-done').onclick = async () => {
+        if (isDone) completed.delete(asg.id);
+        else completed.add(asg.id);
+        try {
+          await updateDoc(doc(db, 'users', state.user.uid), {
+            completedAssignmentIds: Array.from(completed),
+            updatedAt: Date.now()
+          });
+          closeModal();
+          toast(isDone ? 'Marked in progress.' : 'Marked complete!');
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, `users/${state.user.uid}`);
+        }
+      };
+
+      document.getElementById('ad-doc').onclick = async () => {
+        const existing = asg.docId ? state.docs.find((d) => d.id === asg.docId) : null;
+        if (existing) {
+          state.ui.activeDocId = existing.id;
+          closeModal();
+          navigate('docs');
+          return;
+        }
+        try {
+          const ref = await addDoc(collection(db, 'documents'), {
+            classId: state.profile.classId,
+            ownerId: state.user.uid,
+            subject: asg.subject,
+            title: `${asg.title} — Shared Notes`,
+            content: `## ${asg.title}\n- ${asg.details}\n- Add our class study notes below!`,
+            updatedByUid: state.user.uid,
+            updatedByName: state.profile.displayName,
+            updatedAt: Date.now(),
+            history: [{ time: Date.now(), author: state.profile.displayName, note: 'Created from calendar assignment' }]
+          });
+          if (isOwner) {
+            await updateDoc(doc(db, 'assignments', asg.id), { docId: ref.id });
+          }
+          state.ui.activeDocId = ref.id;
+          closeModal();
+          navigate('docs');
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, 'documents');
+        }
+      };
+
+      document.getElementById('ad-wb').onclick = () => {
+        closeModal();
+        navigate('whiteboard');
+      };
+
+      document.getElementById('ad-chat').onclick = () => {
+        state.ui.activeChannel = asg.subject;
+        closeModal();
+        navigate('chat');
+      };
+
+      const delBtn = document.getElementById('ad-del');
+      if (delBtn) {
+        delBtn.onclick = async () => {
+          try {
+            await deleteDoc(doc(db, 'assignments', asg.id));
+            closeModal();
+            toast('Assignment removed.');
+          } catch (err) {
+            handleFirestoreError(err, OperationType.DELETE, `assignments/${asg.id}`);
+          }
+        };
+      }
+    }
+  );
+}
+
+/* ================= 2. INTERACTIVE CLASS CHAT ================= */
+function renderChatView() {
+  const ch = state.ui.activeChannel;
+  const msgs = state.messages.filter((m) => m.channel === ch);
+  const onlineCount = state.members.filter(isMemberOnline).length;
+
+  const main = document.getElementById('app-main');
+  main.innerHTML = `
+    <div class="chat-layout">
+      <aside class="card">
+        <h2 class="section-title" style="margin-bottom:10px">Channels</h2>
+        <div class="stack-sm">
+          ${CHANNELS.map((c) => {
+            const count = state.messages.filter((m) => m.channel === c).length;
+            return `
+              <button type="button" class="channel-btn ${c === ch ? 'active' : ''}" data-ch="${esc(c)}">
+                <span># ${esc(c.toLowerCase().replace(/\s+/g, '-'))}</span>
+                <span class="mono field-hint">${count}</span>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </aside>
+
+      <section class="card card-featured stack-sm">
+        <div class="row-between">
+          <div class="row">
+            <h2 class="section-title"># ${esc(ch.toLowerCase().replace(/\s+/g, '-'))}</h2>
+            ${ch !== 'All Class' ? subjectPill(ch) : `<span class="source-pill done">${esc(state.profile.classId)}</span>`}
+          </div>
+          <span class="field-hint">${msgs.length} message${msgs.length === 1 ? '' : 's'}</span>
+        </div>
+
+        <div id="chat-feed" class="chat-feed">
+          ${msgs.length ? msgs.map((m) => {
+            const isMe = state.user && m.ownerId === state.user.uid;
+            return `
+              <div class="chat-row ${isMe ? 'me' : ''}">
+                ${avatarHtml(m, 'sm')}
+                <div class="chat-bubble">
+                  <div class="chat-meta"><strong>${esc(m.authorName)}</strong> · ${esc(formatTime(m.createdAt))}</div>
+                  <div>${esc(m.text)}</div>
+                </div>
+              </div>
+            `;
+          }).join('') : `<div class="callout">No messages in #${esc(ch.toLowerCase())} yet — start the conversation!</div>`}
+        </div>
+
+        <form id="chat-form" class="row" style="gap:8px">
+          <input id="chat-input" class="input" maxlength="500" placeholder="Message #${esc(ch.toLowerCase())}..." style="flex:1" required>
+          <button type="submit" class="btn btn-primary">Send</button>
+        </form>
+      </section>
+
+      <aside class="card">
+        <div class="row-between" style="margin-bottom:10px">
+          <h2 class="section-title">Online</h2>
+          <span class="source-pill done">${onlineCount} active</span>
+        </div>
+        <div class="stack-sm">
+          ${state.members.map((m) => {
+            const online = isMemberOnline(m);
+            return `
+              <div class="row" style="font-size:.84rem">
+                <div class="avatar-wrap">
+                  ${avatarHtml(m, 'sm')}
+                  <span class="presence-dot on-light ${online ? '' : 'offline'}"></span>
+                </div>
+                <div style="min-width:0">
+                  <strong class="ellipsis" style="display:block;line-height:1.2">${esc(m.displayName)}</strong>
+                  <span class="field-hint ellipsis" style="display:block">${esc(online ? (m.statusText || 'Online') : 'Offline')}</span>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </aside>
+    </div>
+  `;
+
+  const feed = document.getElementById('chat-feed');
+  feed.scrollTop = feed.scrollHeight;
+
+  main.querySelectorAll('[data-ch]').forEach((b) => { b.onclick = () => { state.ui.activeChannel = b.dataset.ch; renderActiveView(); }; });
+
+  document.getElementById('chat-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const input = document.getElementById('chat-input');
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    try {
+      await addDoc(collection(db, 'messages'), {
+        classId: state.profile.classId,
+        channel: ch,
+        ownerId: state.user.uid,
+        authorName: state.profile.displayName,
+        authorColor: state.profile.avatarColor || '#0D7377',
+        authorAvatar: state.profile.avatarUrl || '',
+        text,
+        createdAt: Date.now()
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'messages');
+    }
+  };
+}
+
+/* ================= 3. COLLABORATIVE SHARED DOCS ================= */
+function renderDocsView() {
+  const filtered = state.docs.filter((d) => state.ui.docSubject === 'All' || d.subject === state.ui.docSubject);
+  const activeDoc = state.docs.find((d) => d.id === state.ui.activeDocId) || filtered[0] || state.docs[0];
+  if (activeDoc) state.ui.activeDocId = activeDoc.id;
+
+  const main = document.getElementById('app-main');
+  main.innerHTML = `
+    <div class="stack-md">
+      <section class="card">
+        <div class="row-between">
+          <div class="chip-bar">
+            ${['All', ...SUBJECTS].map((sub) => `
+              <button type="button" class="chip ${state.ui.docSubject === sub ? 'active' : ''}" data-dsub="${sub}">${sub}</button>
+            `).join('')}
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-new-doc">+ New Shared Doc</button>
+        </div>
+      </section>
+
+      <div class="workspace-split">
+        <aside class="card">
+          <div class="stack-sm">
+            ${filtered.length ? filtered.map((d) => `
+              <button type="button" class="doc-item ${activeDoc && d.id === activeDoc.id ? 'active' : ''}" data-sel-doc="${esc(d.id)}">
+                <div class="row-between" style="margin-bottom:4px">${subjectPill(d.subject)}<span class="field-hint">${esc(formatTime(d.updatedAt))}</span></div>
+                <strong style="display:block;font-size:.9rem">${esc(d.title)}</strong>
+                <span class="field-hint">Last edited by ${esc(d.updatedByName)}</span>
+              </button>
+            `).join('') : '<div class="field-hint">No shared docs in this subject yet.</div>'}
+          </div>
+        </aside>
+
+        <section class="card card-featured">
+          ${activeDoc ? `
+            <div class="stack-md">
+              <div class="row-between">
+                <div class="row">${subjectPill(activeDoc.subject)}<span class="source-pill done">Live Class Doc</span></div>
+                <button type="button" class="btn btn-sm btn-ghost" id="btn-doc-hist">🕒 History (${(activeDoc.history || []).length})</button>
+              </div>
+
+              <input id="doc-title-input" class="input" maxlength="120" style="font-size:1.12rem;font-weight:700" value="${esc(activeDoc.title)}">
+
+              ${state.ui.showDocHistory ? `
+                <div class="callout">
+                  <strong>Recent Edits</strong>
+                  <ul style="margin:6px 0 0;padding-left:18px">
+                    ${(activeDoc.history || []).slice(0, 8).map((h) => `<li style="font-size:.84rem"><strong>${esc(h.author)}</strong> (${esc(formatTime(h.time))}): ${esc(h.note)}</li>`).join('')}
+                  </ul>
+                </div>
+              ` : ''}
+
+              <div class="row">
+                <button type="button" class="chip" data-dfmt="## Section Heading">+ Heading</button>
+                <button type="button" class="chip" data-dfmt="- New bullet point">+ Bullet</button>
+                <button type="button" class="chip" data-dfmt="**important idea**">+ Bold</button>
+                <button type="button" class="chip" data-dfmt="\`formula or code\`">+ Formula/Code</button>
+              </div>
+
+              <div class="doc-editor-grid">
+                <div class="field">
+                  <label for="doc-body-input">Shared Editor</label>
+                  <textarea id="doc-body-input" class="textarea" maxlength="25000" style="min-height:260px">${esc(activeDoc.content)}</textarea>
+                </div>
+                <div class="field">
+                  <label>Formatted Preview</label>
+                  <div id="doc-safe-preview" class="doc-preview"></div>
+                </div>
+              </div>
+
+              <div class="row-between">
+                <span class="field-hint">Last saved by ${esc(activeDoc.updatedByName)} · ${esc(formatTime(activeDoc.updatedAt))}</span>
+                <button type="button" class="btn btn-primary" id="btn-save-doc">💾 Save Changes for Class</button>
+              </div>
+            </div>
+          ` : '<div class="callout">Create your class\'s first shared document to collaborate together!</div>'}
+        </section>
+      </div>
+    </div>
+  `;
+
+  const preview = document.getElementById('doc-safe-preview');
+  const bodyInput = document.getElementById('doc-body-input');
+  if (preview && bodyInput && activeDoc) {
+    renderSafeDoc(preview, activeDoc.content);
+    bodyInput.oninput = () => renderSafeDoc(preview, bodyInput.value);
+  }
+
+  main.querySelectorAll('[data-dsub]').forEach((b) => { b.onclick = () => { state.ui.docSubject = b.dataset.dsub; renderActiveView(); }; });
+  main.querySelectorAll('[data-sel-doc]').forEach((b) => { b.onclick = () => { state.ui.activeDocId = b.dataset.selDoc; state.ui.showDocHistory = false; renderActiveView(); }; });
+
+  const histBtn = document.getElementById('btn-doc-hist');
+  if (histBtn) histBtn.onclick = () => { state.ui.showDocHistory = !state.ui.showDocHistory; renderActiveView(); };
+
+  main.querySelectorAll('[data-dfmt]').forEach((b) => {
+    b.onclick = () => {
+      bodyInput.value += '\n' + b.dataset.dfmt;
+      renderSafeDoc(preview, bodyInput.value);
+      bodyInput.focus();
+    };
+  });
+
+  const saveBtn = document.getElementById('btn-save-doc');
+  if (saveBtn && activeDoc) {
+    saveBtn.onclick = async () => {
+      saveBtn.disabled = true;
+      try {
+        const nextHistory = [{ time: Date.now(), author: state.profile.displayName, note: 'Updated shared notes' }, ...(activeDoc.history || [])].slice(0, 20);
+        await updateDoc(doc(db, 'documents', activeDoc.id), {
+          title: document.getElementById('doc-title-input').value.trim() || activeDoc.title,
+          content: bodyInput.value,
+          updatedByUid: state.user.uid,
+          updatedByName: state.profile.displayName,
+          updatedAt: Date.now(),
+          history: nextHistory
+        });
+        toast('Shared document saved live for classmates!');
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `documents/${activeDoc.id}`);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+  }
+
+  document.getElementById('btn-new-doc').onclick = () => {
+    openModal(
+      'Create Shared Class Document',
+      `
+        <form id="nd-form" class="stack-sm">
+          <div class="field"><label for="nd-subj">Subject</label><select id="nd-subj" class="select">${SUBJECTS.map((s) => `<option>${s}</option>`).join('')}</select></div>
+          <div class="field"><label for="nd-title">Document Title</label><input id="nd-title" class="input" maxlength="120" placeholder="e.g., History Athens vs. Sparta Notes" required></div>
+          <div class="field"><label for="nd-body">Starter Notes</label><textarea id="nd-body" class="textarea" placeholder="## Key Ideas&#10;- Write notes together..."></textarea></div>
+          <div class="row-between"><button type="button" class="btn btn-secondary" id="nd-c">Cancel</button><button type="submit" class="btn btn-primary">Create Doc</button></div>
+        </form>
+      `,
+      () => {
+        document.getElementById('nd-c').onclick = closeModal;
+        document.getElementById('nd-form').onsubmit = async (e) => {
+          e.preventDefault();
+          try {
+            const ref = await addDoc(collection(db, 'documents'), {
+              classId: state.profile.classId,
+              ownerId: state.user.uid,
+              subject: document.getElementById('nd-subj').value,
+              title: document.getElementById('nd-title').value.trim(),
+              content: document.getElementById('nd-body').value.trim() || `## Notes\n- Started by ${state.profile.displayName}`,
+              updatedByUid: state.user.uid,
+              updatedByName: state.profile.displayName,
+              updatedAt: Date.now(),
+              history: [{ time: Date.now(), author: state.profile.displayName, note: 'Created document' }]
+            });
+            state.ui.activeDocId = ref.id;
+            closeModal();
+            toast('Created shared document!');
+          } catch (err) {
+            handleFirestoreError(err, OperationType.CREATE, 'documents');
+          }
+        };
+      }
+    );
+  };
+}
+
+/* ================= 4. REAL-TIME COLLABORATIVE WHITEBOARD ================= */
+function drawTemplate(ctx, width, height, template) {
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width, height);
+  ctx.strokeStyle = '#EEF2F6';
+  ctx.lineWidth = 1;
+  for (let x = 30; x < width; x += 30) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke(); }
+  for (let y = 30; y < height; y += 30) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke(); }
+
+  if (template === 'fractions') {
+    ctx.font = 'bold 20px sans-serif'; ctx.fillStyle = '#0F172A'; ctx.fillText('Math Model: 3/4 ÷ 1/8 = 6 brackets', 40, 44);
+    for (let i = 0; i < 4; i++) {
+      ctx.fillStyle = i < 3 ? '#DBEAFE' : '#F8FAFC'; ctx.strokeStyle = '#2563EB'; ctx.lineWidth = 2;
+      ctx.fillRect(40 + i * 160, 82, 160, 54); ctx.strokeRect(40 + i * 160, 82, 160, 54);
+      ctx.fillStyle = '#1E3A8A'; ctx.font = '15px sans-serif'; ctx.fillText('1/4', 108 + i * 160, 114);
+    }
+    for (let i = 0; i < 8; i++) {
+      ctx.fillStyle = i < 6 ? '#E0F2F3' : '#F8FAFC'; ctx.strokeStyle = '#0D7377';
+      ctx.fillRect(40 + i * 80, 178, 80, 54); ctx.strokeRect(40 + i * 80, 178, 80, 54);
+      ctx.fillStyle = '#09585B'; ctx.fillText('1/8', 66 + i * 80, 210);
+    }
+  } else if (template === 'foodweb') {
+    ctx.font = 'bold 20px sans-serif'; ctx.fillStyle = '#0F172A'; ctx.fillText('Science: Pond Food Web (Arrows → Eater)', 40, 44);
+    const box = (x, y, t, s, f, st) => {
+      ctx.fillStyle = f; ctx.strokeStyle = st; ctx.lineWidth = 2;
+      ctx.fillRect(x, y, 175, 56); ctx.strokeRect(x, y, 175, 56);
+      ctx.fillStyle = '#0F172A'; ctx.font = 'bold 14px sans-serif'; ctx.fillText(t, x + 12, y + 24);
+      ctx.fillStyle = '#475569'; ctx.font = '12px sans-serif'; ctx.fillText(s, x + 12, y + 43);
+    };
+    box(44, 305, 'Algae & Duckweed', 'Producers (10,000 u)', '#DCFCE7', '#059669');
+    box(280, 220, 'Mayfly Larvae', 'Primary (1,000 u)', '#DBEAFE', '#2563EB');
+    box(520, 145, 'Bullfrogs', 'Secondary (100 u)', '#FEF3C7', '#D97706');
+    box(755, 75, 'Great Blue Heron', 'Tertiary (10 u)', '#FEECE8', '#E0523D');
+    ctx.strokeStyle = '#0D7377'; ctx.lineWidth = 2.5;
+    [[219, 320, 280, 255], [455, 235, 520, 180], [695, 160, 755, 112]].forEach((p) => {
+      ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(p[2], p[3]); ctx.stroke();
+    });
+  } else if (template === 'tech') {
+    ctx.font = 'bold 20px sans-serif'; ctx.fillStyle = '#0F172A'; ctx.fillText('Technology: Quiz Timer If / Else Flowchart', 40, 44);
+    const box = (x, y, w, h, t, f, st) => {
+      ctx.fillStyle = f; ctx.strokeStyle = st; ctx.lineWidth = 2;
+      ctx.fillRect(x, y, w, h); ctx.strokeRect(x, y, w, h);
+      ctx.fillStyle = '#0F172A'; ctx.font = 'bold 14px sans-serif'; ctx.fillText(t, x + 14, y + 32);
+    };
+    box(60, 120, 180, 52, 'Start Timer (60s)', '#E0F2FE', '#0284C7');
+    box(320, 120, 210, 52, 'Is secondsLeft > 0 ?', '#FEF3C7', '#D97706');
+    box(620, 80, 240, 52, 'YES → Subtract 1 sec', '#DCFCE7', '#059669');
+    box(620, 190, 240, 52, 'NO → Show "Time\'s Up!"', '#FEECE8', '#E0523D');
+    ctx.strokeStyle = '#334155'; ctx.lineWidth = 2;
+    [[240, 146, 320, 146], [530, 135, 620, 106], [530, 158, 620, 216]].forEach((p) => {
+      ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(p[2], p[3]); ctx.stroke();
+    });
+  }
+}
+
+function drawStroke(ctx, s) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  if (s.tool === 'text') {
+    ctx.font = 'bold 18px sans-serif';
+    ctx.fillStyle = s.color || '#0F172A';
+    ctx.fillText(String(s.text || '').slice(0, 80), s.x1 || 0, s.y1 || 0);
+  } else if (s.tool === 'pen' || s.tool === 'eraser') {
+    const pts = Array.isArray(s.points) ? s.points : [];
+    if (pts.length > 1) {
+      ctx.strokeStyle = s.tool === 'eraser' ? '#FFFFFF' : (s.color || '#2563EB');
+      ctx.lineWidth = s.tool === 'eraser' ? (s.size || 4) * 4 : (s.size || 4);
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+    }
+  } else {
+    ctx.strokeStyle = s.color || '#2563EB';
+    ctx.lineWidth = s.size || 4;
+    ctx.beginPath();
+    if (s.tool === 'line') {
+      ctx.moveTo(s.x1, s.y1); ctx.lineTo(s.x2, s.y2);
+    } else if (s.tool === 'rect') {
+      ctx.strokeRect(s.x1, s.y1, s.x2 - s.x1, s.y2 - s.y1);
+    } else if (s.tool === 'circle') {
+      ctx.arc(s.x1, s.y1, Math.hypot(s.x2 - s.x1, s.y2 - s.y1), 0, Math.PI * 2);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function renderWhiteboardView() {
+  const activeBoard = state.boards.find((b) => b.id === state.ui.activeBoardId) || state.boards[0];
+  if (activeBoard) state.ui.activeBoardId = activeBoard.id;
+  const colors = ['#0F172A', '#2563EB', '#0D7377', '#D97706', '#E0523D', '#059669', '#4F46E5'];
+
+  const main = document.getElementById('app-main');
+  main.innerHTML = `
+    <div class="stack-md">
+      <section class="card card-featured">
+        <div class="row-between" style="margin-bottom:10px">
+          <div>
+            <h2 class="section-title">${esc(activeBoard ? activeBoard.title : 'Collaborative Whiteboard')}</h2>
+            <p class="field-hint" style="margin:0">Every stroke syncs live across classmates in <strong>${esc(state.profile.classId)}</strong>${activeBoard ? ` · Last updated by ${esc(activeBoard.updatedByName)}` : ''}.</p>
+          </div>
+          <div class="row">
+            <select id="wb-picker" class="select" style="width:auto;min-width:190px">
+              ${state.boards.map((b) => `<option value="${esc(b.id)}" ${activeBoard && b.id === activeBoard.id ? 'selected' : ''}>${esc(b.subject + ': ' + b.title)}</option>`).join('')}
+            </select>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-new-board">+ New Board</button>
+          </div>
+        </div>
+
+        <div class="wb-toolbar">
+          ${[['pen', '✏️ Pen'], ['eraser', '🧽 Eraser'], ['text', '🔤 Text'], ['line', '╱ Line'], ['rect', '▭ Box'], ['circle', '◯ Circle']].map((t) =>
+            `<button type="button" class="wb-btn ${state.ui.wbTool === t[0] ? 'active' : ''}" data-wt="${t[0]}">${t[1]}</button>`
+          ).join('')}
+          ${colors.map((c) =>
+            `<button type="button" class="swatch ${state.ui.wbColor === c ? 'active' : ''}" data-wc="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
+          ).join('')}
+          <select id="wb-size" class="select" style="width:auto;padding:4px 8px;font-size:.8rem">
+            <option value="2" ${state.ui.wbSize === 2 ? 'selected' : ''}>Thin</option>
+            <option value="4" ${state.ui.wbSize === 4 ? 'selected' : ''}>Medium</option>
+            <option value="8" ${state.ui.wbSize === 8 ? 'selected' : ''}>Bold</option>
+          </select>
+          <button type="button" class="wb-btn" id="wb-undo">↩ Undo</button>
+          <button type="button" class="wb-btn" id="wb-clear">🗑 Clear</button>
+          <button type="button" class="wb-btn" data-tpl="blank">⬜ Blank</button>
+          <button type="button" class="wb-btn" data-tpl="fractions">🍰 Fractions</button>
+          <button type="button" class="wb-btn" data-tpl="foodweb">🐸 Food Web</button>
+          <button type="button" class="wb-btn" data-tpl="tech">💻 Flowchart</button>
+        </div>
+
+        <div class="wb-wrap">
+          <canvas id="wb-canvas" width="980" height="430" aria-label="Shared collaborative drawing board"></canvas>
+        </div>
+      </section>
+    </div>
+  `;
+
+  document.getElementById('wb-picker').onchange = (e) => {
+    state.ui.activeBoardId = e.target.value;
+    renderActiveView();
+  };
+
+  document.getElementById('btn-new-board').onclick = () => {
+    openModal(
+      'Create New Shared Whiteboard',
+      `
+        <form id="nwb-f" class="stack-sm">
+          <div class="field"><label for="nwb-s">Subject</label><select id="nwb-s" class="select">${SUBJECTS.map((s) => `<option>${s}</option>`).join('')}</select></div>
+          <div class="field"><label for="nwb-t">Board Title</label><input id="nwb-t" class="input" maxlength="100" placeholder="e.g., Math Ratios Sketch" required></div>
+          <div class="field"><label for="nwb-tpl">Starter Template</label><select id="nwb-tpl" class="select"><option value="blank">Blank Grid</option><option value="fractions">Math Fractions Model</option><option value="foodweb">Science Pond Food Web</option><option value="tech">Technology Flowchart</option></select></div>
+          <div class="row-between"><button type="button" class="btn btn-secondary" id="nwb-c">Cancel</button><button type="submit" class="btn btn-primary">Create Board</button></div>
+        </form>
+      `,
+      () => {
+        document.getElementById('nwb-c').onclick = closeModal;
+        document.getElementById('nwb-f').onsubmit = async (e) => {
+          e.preventDefault();
+          try {
+            const ref = await addDoc(collection(db, 'whiteboards'), {
+              classId: state.profile.classId,
+              ownerId: state.user.uid,
+              subject: document.getElementById('nwb-s').value,
+              title: document.getElementById('nwb-t').value.trim(),
+              template: document.getElementById('nwb-tpl').value,
+              strokes: [],
+              updatedByUid: state.user.uid,
+              updatedByName: state.profile.displayName,
+              updatedAt: Date.now()
+            });
+            state.ui.activeBoardId = ref.id;
+            closeModal();
+            toast('Shared whiteboard created!');
+          } catch (err) {
+            handleFirestoreError(err, OperationType.CREATE, 'whiteboards');
+          }
+        };
+      }
+    );
+  };
+
+  if (!activeBoard) return;
+
+  const cv = document.getElementById('wb-canvas');
+  const ctx = cv.getContext('2d');
+  const strokes = Array.isArray(activeBoard.strokes) ? activeBoard.strokes.slice() : [];
+
+  const redrawAll = () => {
+    drawTemplate(ctx, cv.width, cv.height, activeBoard.template || 'blank');
+    strokes.forEach((st) => drawStroke(ctx, st));
+  };
+  redrawAll();
+
+  const persistBoard = async (nextStrokes, nextTemplate = activeBoard.template) => {
+    try {
+      await updateDoc(doc(db, 'whiteboards', activeBoard.id), {
+        template: nextTemplate || 'blank',
+        strokes: nextStrokes.slice(-400),
+        updatedByUid: state.user.uid,
+        updatedByName: state.profile.displayName,
+        updatedAt: Date.now()
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `whiteboards/${activeBoard.id}`);
+    }
+  };
+
+  let drawing = false;
+  let currentStroke = null;
+  const getPos = (e) => {
+    const r = cv.getBoundingClientRect();
+    const cx = e.touches ? e.touches[0].clientX : e.clientX;
+    const cy = e.touches ? e.touches[0].clientY : e.clientY;
+    return {
+      x: Math.round(((cx - r.left) / r.width) * cv.width),
+      y: Math.round(((cy - r.top) / r.height) * cv.height)
+    };
+  };
+
+  const startDraw = (e) => {
+    const p = getPos(e);
+    if (state.ui.wbTool === 'text') {
+      const txt = window.prompt('Enter text to place on the shared whiteboard:');
+      if (txt && txt.trim()) {
+        strokes.push({ tool: 'text', color: state.ui.wbColor, x1: p.x, y1: p.y, text: txt.trim().slice(0, 80) });
+        redrawAll();
+        persistBoard(strokes);
+      }
+      return;
+    }
+    drawing = true;
+    if (state.ui.wbTool === 'pen' || state.ui.wbTool === 'eraser') {
+      currentStroke = { tool: state.ui.wbTool, color: state.ui.wbColor, size: state.ui.wbSize, points: [p] };
+    } else {
+      currentStroke = { tool: state.ui.wbTool, color: state.ui.wbColor, size: state.ui.wbSize, x1: p.x, y1: p.y, x2: p.x, y2: p.y };
+    }
+  };
+
+  const moveDraw = (e) => {
+    if (!drawing || !currentStroke) return;
+    e.preventDefault();
+    const p = getPos(e);
+    if (currentStroke.points) {
+      const prev = currentStroke.points[currentStroke.points.length - 1];
+      if (Math.hypot(p.x - prev.x, p.y - prev.y) >= 4) {
+        currentStroke.points.push(p);
+      }
+    } else {
+      currentStroke.x2 = p.x;
+      currentStroke.y2 = p.y;
+    }
+    redrawAll();
+    drawStroke(ctx, currentStroke);
+  };
+
+  const endDraw = () => {
+    if (!drawing || !currentStroke) return;
+    drawing = false;
+    strokes.push(currentStroke);
+    currentStroke = null;
+    redrawAll();
+    persistBoard(strokes);
+  };
+
+  cv.onmousedown = startDraw;
+  cv.onmousemove = moveDraw;
+  window.onmouseup = endDraw;
+  cv.ontouchstart = startDraw;
+  cv.ontouchmove = moveDraw;
+  cv.ontouchend = endDraw;
+
+  main.querySelectorAll('[data-wt]').forEach((b) => {
+    b.onclick = () => { state.ui.wbTool = b.dataset.wt; renderActiveView(); };
+  });
+  main.querySelectorAll('[data-wc]').forEach((b) => {
+    b.onclick = () => { state.ui.wbColor = b.dataset.wc; renderActiveView(); };
+  });
+  document.getElementById('wb-size').onchange = (e) => { state.ui.wbSize = Number(e.target.value) || 4; };
+  document.getElementById('wb-undo').onclick = () => {
+    if (!strokes.length) return;
+    strokes.pop();
+    redrawAll();
+    persistBoard(strokes);
+  };
+  document.getElementById('wb-clear').onclick = () => {
+    strokes.length = 0;
+    redrawAll();
+    persistBoard(strokes);
+  };
+  main.querySelectorAll('[data-tpl]').forEach((b) => {
+    b.onclick = () => {
+      persistBoard(strokes, b.dataset.tpl);
+    };
+  });
+}
+
+function openOnlineModal() {
+  openModal(
+    `Classmates in ${state.profile?.classId || 'Your Class'}`,
+    `<div class="stack-sm">
+      <div class="field-hint">Share class code <strong class="mono">${esc(state.profile?.classId || '')}</strong> so classmates can sign up and appear live here!</div>
+      ${state.members.map((m) => {
+        const online = isMemberOnline(m);
+        return `
+          <div class="item-card row-between">
+            <div class="row">
+              <div class="avatar-wrap">
+                ${avatarHtml(m)}
+                <span class="presence-dot on-light ${online ? '' : 'offline'}"></span>
+              </div>
+              <div>
+                <strong>${esc(m.displayName)}</strong>
+                <div class="field-hint">${esc(online ? (m.statusText || 'Online') : 'Offline')}</div>
+              </div>
+            </div>
+            <span class="source-pill ${online ? 'done' : 'upload'}">${online ? 'Online' : 'Offline'}</span>
+          </div>
+        `;
+      }).join('')}
+    </div>`
+  );
+}
+
+/* ================= AUTH LIFECYCLE & GLOBAL WIRING ================= */
+let userProfileUnsub = null;
+
+onAuthStateChanged(auth, async (user) => {
+  if (userProfileUnsub) { userProfileUnsub(); userProfileUnsub = null; }
+  clearSubscriptions();
+
+  state.user = user;
+  state.profile = null;
+  state.classroom = null;
+  state.members = [];
+  state.assignments = [];
+  state.messages = [];
+  state.docs = [];
+  state.boards = [];
+
+  if (!user) {
+    renderAll();
+    return;
+  }
+
+  // Authenticated connectivity check per reference guidelines
+  try {
+    await getDocFromServer(doc(db, 'users', user.uid));
+  } catch (err) {
+    if (String(err?.message || '').includes('the client is offline')) {
+      showAuthBanner('Unable to reach the classroom server right now. Check your connection and reload.');
+    }
+  }
+
+  let currentClassId = null;
+  userProfileUnsub = onSnapshot(
+    doc(db, 'users', user.uid),
+    (snap) => {
+      state.profile = snap.exists() ? snap.data() : null;
+      const nextClassId = state.profile?.classId || null;
+      if (nextClassId !== currentClassId) {
+        currentClassId = nextClassId;
+        if (nextClassId) {
+          attachClassSubscriptions(nextClassId);
+        } else {
+          clearSubscriptions();
+        }
+      }
+      renderAll();
+      if (!nextClassId) {
+        openClassAndProfileModal('join');
+      }
+    },
+    (err) => handleFirestoreError(err, OperationType.GET, `users/${user.uid}`)
+  );
+});
+
+window.addEventListener('beforeunload', () => {
+  if (state.user && state.profile?.classId) {
+    touchPresence(false);
+  }
+});
+
+document.querySelectorAll('.nav-btn[data-view], .mobile-nav-btn[data-view]').forEach((b) => {
+  b.onclick = () => navigate(b.dataset.view);
+});
+document.getElementById('btn-menu-toggle').onclick = openDrawer;
+document.getElementById('drawer-backdrop').onclick = closeDrawer;
+document.getElementById('btn-sb-signin').onclick = ensureSignedIn;
+document.getElementById('btn-top-signin').onclick = ensureSignedIn;
+document.getElementById('btn-top-class').onclick = () => openClassAndProfileModal('join');
+document.getElementById('btn-edit-profile').onclick = () => openClassAndProfileModal('profile');
+document.getElementById('btn-top-upload').onclick = openUploadAssignmentModal;
+document.getElementById('btn-top-api').onclick = openApiPullModal;
+document.getElementById('btn-online-pill').onclick = openOnlineModal;
+document.getElementById('modal-close').onclick = closeModal;
+document.getElementById('modal-backdrop').onclick = (e) => { if (e.target.id === 'modal-backdrop') closeModal(); };
+document.getElementById('btn-signout').onclick = async () => {
+  await touchPresence(false);
+  await signOutUser();
+  toast('Signed out.');
+};
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeModal();
+    closeDrawer();
+  }
+});
+
+renderAll();

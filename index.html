@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>StudyCircle — Shared Class Calendar, Chat, Docs &amp; Whiteboard</title>
+  <meta name="description" content="StudyCircle helps classmates collaborate on homework calendars, real-time class chat, shared documents, and collaborative whiteboards across Greek, Math, History, ELA, Science, and Technology.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%230D7377'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='800' font-size='16'%3ESC%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/src/styles.css">
+</head>
+<body>
+  <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <aside id="sidebar" class="sidebar" aria-label="Class navigation">
+      <div class="sidebar-brand">
+        <div class="brand-logo" aria-hidden="true">SC</div>
+        <div>
+          <div class="brand-title">StudyCircle</div>
+          <div id="sb-class-label" class="brand-sub">Class Collaboration</div>
+        </div>
+      </div>
+
+      <nav class="sidebar-section" aria-label="Main workspace">
+        <div class="sidebar-label">Workspace</div>
+        <ul class="nav-list">
+          <li><button type="button" class="nav-btn active" data-view="calendar">📅 Shared Calendar <span id="badge-asg-count" class="nav-badge">0</span></button></li>
+          <li><button type="button" class="nav-btn" data-view="chat">💬 Class Chat <span id="badge-chat-count" class="nav-badge warm">0</span></button></li>
+          <li><button type="button" class="nav-btn" data-view="docs">📝 Shared Docs <span id="badge-doc-count" class="nav-badge">0</span></button></li>
+          <li><button type="button" class="nav-btn" data-view="whiteboard">🎨 Whiteboard</button></li>
+        </ul>
+      </nav>
+
+      <section class="sidebar-section" aria-label="Classmates online now">
+        <div class="sidebar-label">
+          <span>Classmates Online</span>
+          <span id="sb-online-count" class="mono" style="color:#34D399">0 online</span>
+        </div>
+        <div id="sidebar-online-list" class="online-list">
+          <div class="online-empty">Sign in and join a class to see who is online.</div>
+        </div>
+      </section>
+
+      <div class="sidebar-footer">
+        <div id="sb-auth-signed-out" class="stack-sm">
+          <button type="button" id="btn-sb-signin" class="btn btn-primary" style="width:100%">Sign in with Google</button>
+          <div id="sb-iframe-fallback" class="hidden" style="text-align:center;font-size:.78rem">
+            <a id="sb-open-browser-link" href="#" target="_blank" rel="noopener noreferrer" style="color:#7DD3FC;font-weight:600">Open in Browser to Sign In →</a>
+          </div>
+        </div>
+
+        <div id="sb-auth-signed-in" class="hidden">
+          <div class="profile-row">
+            <div class="avatar-wrap">
+              <div id="sb-user-avatar" class="avatar">ST</div>
+              <span class="presence-dot" title="Online"></span>
+            </div>
+            <div style="min-width:0">
+              <div id="sb-user-name" class="ellipsis" style="font-weight:700;font-size:.88rem">Student</div>
+              <div id="sb-user-status" class="ellipsis" style="font-size:.73rem;color:var(--on-dark-muted)">Online</div>
+            </div>
+          </div>
+          <div class="row" style="gap:6px">
+            <button type="button" id="btn-edit-profile" class="btn btn-sm btn-sidebar-ghost" style="flex:1">👤 Profile &amp; Class</button>
+            <button type="button" id="btn-signout" class="btn btn-sm btn-sidebar-ghost" title="Sign out">Sign out</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-column">
+      <header class="topbar">
+        <div class="row" style="min-width:0">
+          <button type="button" id="btn-menu-toggle" class="menu-toggle" aria-label="Open menu">☰</button>
+          <div style="min-width:0">
+            <h1 id="topbar-title" class="topbar-title">Shared Assignment Calendar</h1>
+            <p id="topbar-sub" class="topbar-sub">Upload class assignments or pull from classroom feeds across all 6 subjects</p>
+          </div>
+        </div>
+
+        <div class="row" id="topbar-controls">
+          <button type="button" id="btn-online-pill" class="online-pill hidden" title="See who is online in your class">
+            <span class="live-pulse" aria-hidden="true"></span>
+            <span id="top-online-label">1 online</span>
+          </button>
+          <button type="button" id="btn-top-signin" class="btn btn-sm btn-primary">Sign in with Google</button>
+          <button type="button" id="btn-top-class" class="btn btn-sm btn-secondary hidden">🔑 Class Code</button>
+          <button type="button" id="btn-top-upload" class="btn btn-sm btn-primary hidden">+ Upload Assignment</button>
+          <button type="button" id="btn-top-api" class="btn btn-sm btn-blue hidden">🔄 Pull via API</button>
+        </div>
+      </header>
+
+      <div id="auth-error-banner" class="callout danger hidden" role="alert" style="margin:14px 22px 0"></div>
+
+      <main id="app-main" class="content-area" tabindex="-1"></main>
+
+      <footer class="app-footer">
+        <span><strong>StudyCircle</strong> · Greek · Math · History · ELA · Science · Technology</span>
+        <span id="footer-class-hint">Share your class code with classmates to collaborate live.</span>
+      </footer>
+    </div>
+  </div>
+
+  <nav class="mobile-bottom-nav" aria-label="Mobile navigation">
+    <button type="button" class="mobile-nav-btn active" data-view="calendar"><span>📅</span>Calendar</button>
+    <button type="button" class="mobile-nav-btn" data-view="chat"><span>💬</span>Chat</button>
+    <button type="button" class="mobile-nav-btn" data-view="docs"><span>📝</span>Docs</button>
+    <button type="button" class="mobile-nav-btn" data-view="whiteboard"><span>🎨</span>Board</button>
+  </nav>
+
+  <!-- Reusable Accessible Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-panel">
+      <div class="row-between" style="margin-bottom:14px">
+        <h2 id="modal-title" class="section-title">Dialog</h2>
+        <button type="button" id="modal-close" class="btn btn-sm btn-ghost" aria-label="Close">✕</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

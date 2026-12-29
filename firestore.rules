@@ -1,0 +1,239 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection classes (ID: special class code ^[A-Z0-9-]{4,20}$) -> fields: classId (string), name (string <= 60), createdBy (string <= 128), createdAt (number). Server-managed via Firebase Admin SDK.
+// - Collection users (ID: Firebase Auth uid) -> PII-free student profile: uid (string, immutable), displayName (string 1..40), avatarUrl (string <= 120000, https or image data URL), avatarColor (hex string), statusText (string <= 80), classId (string, immutable by client, set via server class-code join/create), isOnline (bool), lastSeen (number), completedAssignmentIds (list <= 200 unique IDs), updatedAt (number).
+// - Collection assignments (ID: auto/seeded) -> fields: classId (immutable), ownerId (immutable), subject (enum 6 subjects), title (2..120), dueDate (YYYY-MM-DD), details (<= 1200), sourceType (upload|api, immutable; client create upload only), sourceLabel (<= 80), fileName (<= 120), fileSizeKb (number >= 0), docId (<= 128), createdAt (number, immutable).
+// - Collection messages (ID: auto/seeded) -> fields: classId, ownerId, channel (All Class + 6 subjects), authorName (1..40), authorColor (hex), authorAvatar (<= 120000), text (1..500), createdAt (number). Immutable once posted.
+// - Collection documents (ID: auto/seeded) -> fields: classId (immutable), ownerId (immutable), subject (enum), title (2..120), content (<= 25000), updatedByUid (caller uid), updatedByName (1..40), updatedAt (number), history (list <= 20).
+// - Collection whiteboards (ID: auto/seeded) -> fields: classId (immutable), ownerId (immutable), subject (enum), title (2..100), template (blank|fractions|foodweb|tech), strokes (list <= 400), updatedByUid (caller uid), updatedByName (1..40), updatedAt (number).
+//
+// Access Matrix:
+// - classes/{classId}: get -> class member only; list/create/update/delete -> server only (false).
+// - users/{userId}: get -> owner OR same-class member; list -> same-class member (requires where('classId', '==', callerClassId)); create -> server only (false, prevents spoofing classId); update -> owner only with uid & classId immutable; delete -> owner only.
+// - assignments/{assignmentId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid, sourceType == 'upload'); update/delete -> same-class member AND ownerId == auth.uid.
+// - messages/{messageId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid); update -> false; delete -> same-class member AND ownerId == auth.uid.
+// - documents/{docId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid); update -> same-class member (classId & ownerId immutable, updatedByUid == auth.uid); delete -> same-class member AND ownerId == auth.uid.
+// - whiteboards/{boardId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid); update -> same-class member (classId & ownerId immutable, updatedByUid == auth.uid); delete -> same-class member AND ownerId == auth.uid.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasUserProfile() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function callerClassId() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.classId;
+    }
+
+    function isClassMember(classId) {
+      return hasUserProfile() && classId is string && callerClassId() == classId;
+    }
+
+    function classExists(classId) {
+      return classId is string
+        && exists(/databases/$(database)/documents/classes/$(classId));
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidClassCode(code) {
+      return code is string && code.matches("^[A-Z0-9-]{4,20}$");
+    }
+
+    function isValidHexColor(color) {
+      return color is string && color.matches("^#[0-9a-fA-F]{6}$");
+    }
+
+    function isValidAvatar(url) {
+      return url is string
+        && url.size() <= 120000
+        && (url == ""
+          || url.matches("^https://.*")
+          || url.matches("^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$"));
+    }
+
+    function isValidSubject(subject) {
+      return subject is string
+        && subject in ['Greek', 'Math', 'History', 'ELA', 'Science', 'Technology'];
+    }
+
+    function isValidChannel(channel) {
+      return channel is string
+        && channel in ['All Class', 'Greek', 'Math', 'History', 'ELA', 'Science', 'Technology'];
+    }
+
+    function isValidDateString(d) {
+      return d is string && d.matches("^[0-9]{4}-[0-9]{2}-[0-9]{2}$");
+    }
+
+    function isValidUser(data) {
+      return hasRequiredFields(['uid', 'displayName', 'avatarColor', 'statusText', 'classId', 'isOnline', 'lastSeen', 'updatedAt'])
+        && hasOnlyAllowedFields(['uid', 'displayName', 'avatarUrl', 'avatarColor', 'statusText', 'classId', 'isOnline', 'lastSeen', 'completedAssignmentIds', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && isValidAvatar(data.get('avatarUrl', ''))
+        && isValidHexColor(data.avatarColor)
+        && data.statusText is string && data.statusText.size() <= 80
+        && isValidClassCode(data.classId)
+        && data.isOnline is bool
+        && data.lastSeen is number && data.lastSeen >= 0
+        && data.updatedAt is number && data.updatedAt >= 0
+        && data.get('completedAssignmentIds', []) is list
+        && data.get('completedAssignmentIds', []).size() <= 200
+        && data.get('completedAssignmentIds', []).toSet().size() == data.get('completedAssignmentIds', []).size();
+    }
+
+    function isValidAssignment(data) {
+      return hasRequiredFields(['classId', 'ownerId', 'subject', 'title', 'dueDate', 'details', 'sourceType', 'sourceLabel', 'createdAt'])
+        && hasOnlyAllowedFields(['classId', 'ownerId', 'subject', 'title', 'dueDate', 'details', 'sourceType', 'sourceLabel', 'fileName', 'fileSizeKb', 'docId', 'createdAt'])
+        && isValidClassCode(data.classId)
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && isValidSubject(data.subject)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 120
+        && isValidDateString(data.dueDate)
+        && data.details is string && data.details.size() <= 1200
+        && data.sourceType in ['upload', 'api']
+        && data.sourceLabel is string && data.sourceLabel.size() >= 1 && data.sourceLabel.size() <= 80
+        && data.get('fileName', '') is string && data.get('fileName', '').size() <= 120
+        && data.get('fileSizeKb', 0) is number && data.get('fileSizeKb', 0) >= 0 && data.get('fileSizeKb', 0) <= 500000
+        && data.get('docId', '') is string && data.get('docId', '').size() <= 128
+        && data.createdAt is number && data.createdAt >= 0;
+    }
+
+    function isValidMessage(data) {
+      return hasRequiredFields(['classId', 'channel', 'ownerId', 'authorName', 'authorColor', 'text', 'createdAt'])
+        && hasOnlyAllowedFields(['classId', 'channel', 'ownerId', 'authorName', 'authorColor', 'authorAvatar', 'text', 'createdAt'])
+        && isValidClassCode(data.classId)
+        && isValidChannel(data.channel)
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
+        && isValidHexColor(data.authorColor)
+        && isValidAvatar(data.get('authorAvatar', ''))
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
+        && data.createdAt is number && data.createdAt >= 0;
+    }
+
+    function isValidDocument(data) {
+      return hasRequiredFields(['classId', 'ownerId', 'subject', 'title', 'content', 'updatedByUid', 'updatedByName', 'updatedAt'])
+        && hasOnlyAllowedFields(['classId', 'ownerId', 'subject', 'title', 'content', 'updatedByUid', 'updatedByName', 'updatedAt', 'history'])
+        && isValidClassCode(data.classId)
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && isValidSubject(data.subject)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 120
+        && data.content is string && data.content.size() <= 25000
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 40
+        && data.updatedAt is number && data.updatedAt >= 0
+        && data.get('history', []) is list && data.get('history', []).size() <= 20;
+    }
+
+    function isValidWhiteboard(data) {
+      return hasRequiredFields(['classId', 'ownerId', 'subject', 'title', 'template', 'strokes', 'updatedByUid', 'updatedByName', 'updatedAt'])
+        && hasOnlyAllowedFields(['classId', 'ownerId', 'subject', 'title', 'template', 'strokes', 'updatedByUid', 'updatedByName', 'updatedAt'])
+        && isValidClassCode(data.classId)
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && isValidSubject(data.subject)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 100
+        && data.template in ['blank', 'fractions', 'foodweb', 'tech']
+        && data.strokes is list && data.strokes.size() <= 400
+        && data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128
+        && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 40
+        && data.updatedAt is number && data.updatedAt >= 0;
+    }
+
+    match /classes/{classId} {
+      allow get: if isClassMember(classId);
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isClassMember(resource.data.classId);
+      allow list: if isClassMember(resource.data.classId);
+      allow create: if false;
+      allow update: if isOwner(userId)
+        && isValidUser(request.resource.data)
+        && areImmutableFieldsUnchanged(['uid', 'classId']);
+      allow delete: if isOwner(userId);
+    }
+
+    match /assignments/{assignmentId} {
+      allow get, list: if isClassMember(resource.data.classId);
+      allow create: if isClassMember(request.resource.data.classId)
+        && classExists(request.resource.data.classId)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.sourceType == 'upload'
+        && isValidAssignment(request.resource.data);
+      allow update: if isClassMember(resource.data.classId)
+        && resource.data.ownerId == request.auth.uid
+        && isValidAssignment(request.resource.data)
+        && areImmutableFieldsUnchanged(['classId', 'ownerId', 'sourceType', 'createdAt']);
+      allow delete: if isClassMember(resource.data.classId)
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /messages/{messageId} {
+      allow get, list: if isClassMember(resource.data.classId);
+      allow create: if isClassMember(request.resource.data.classId)
+        && classExists(request.resource.data.classId)
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidMessage(request.resource.data);
+      allow update: if false;
+      allow delete: if isClassMember(resource.data.classId)
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /documents/{docId} {
+      allow get, list: if isClassMember(resource.data.classId);
+      allow create: if isClassMember(request.resource.data.classId)
+        && classExists(request.resource.data.classId)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.updatedByUid == request.auth.uid
+        && isValidDocument(request.resource.data);
+      allow update: if isClassMember(resource.data.classId)
+        && request.resource.data.updatedByUid == request.auth.uid
+        && isValidDocument(request.resource.data)
+        && areImmutableFieldsUnchanged(['classId', 'ownerId']);
+      allow delete: if isClassMember(resource.data.classId)
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /whiteboards/{boardId} {
+      allow get, list: if isClassMember(resource.data.classId);
+      allow create: if isClassMember(request.resource.data.classId)
+        && classExists(request.resource.data.classId)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.updatedByUid == request.auth.uid
+        && isValidWhiteboard(request.resource.data);
+      allow update: if isClassMember(resource.data.classId)
+        && request.resource.data.updatedByUid == request.auth.uid
+        && isValidWhiteboard(request.resource.data)
+        && areImmutableFieldsUnchanged(['classId', 'ownerId']);
+      allow delete: if isClassMember(resource.data.classId)
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
