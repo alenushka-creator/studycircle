@@ -1,7 +1,11 @@
 // Client-Side Google Identity Services (GSI) Token Manager for Gmail API (gmail.send)
 // Stores access tokens strictly in memory — never in localStorage, sessionStorage, or IndexedDB.
 
-export const SCOPES = ['https://www.googleapis.com/auth/gmail.send'];
+export const SCOPES = [
+  'https://www.googleapis.com/auth/gmail.send',
+  'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+  'https://www.googleapis.com/auth/calendar.events.readonly'
+];
 
 const DEFAULT_EXPIRY_S = 3599;
 const EXPIRY_BUFFER_S = 300;
@@ -85,7 +89,7 @@ export async function getAccessToken(options = { interactive: true }) {
   if (!options.interactive) throw new Error('Not authenticated');
   if (!authInitialized) initGoogleAuth();
   if (!tokenClient) {
-    throw new Error('Direct Gmail sending requires VITE_GOOGLE_CLIENT_ID. Use "Open in Gmail" or "Open Email App" below to send immediately.');
+    throw new Error('Google OAuth Client ID (VITE_GOOGLE_CLIENT_ID) is not configured.');
   }
   if (inFlightRequest) return inFlightRequest;
 
@@ -123,10 +127,10 @@ export async function fetchWorkspaceApi(url, init = {}, options = { interactive:
   const res = await fetch(url, { ...init, headers });
   if (res.status === 401) {
     clearAccessToken();
-    throw new Error('401 Unauthorized: Gmail session expired. Please authorize again.');
+    throw new Error('401 Unauthorized: Google session expired. Please authorize again.');
   }
   if (!res.ok) {
-    throw new Error(`Gmail API Error (${res.status}): ${(await res.text()) || res.statusText}`);
+    throw new Error(`Google API Error (${res.status}): ${(await res.text()) || res.statusText}`);
   }
   return res.status === 204 ? undefined : res.json();
 }
@@ -154,6 +158,30 @@ export async function sendGmailInvite({ to, subject, bodyText }) {
     { method: 'POST', body: JSON.stringify({ raw }) },
     { interactive: true }
   );
+}
+
+export async function listGoogleCalendars() {
+  const data = await fetchWorkspaceApi(
+    'https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader&maxResults=100',
+    { method: 'GET' },
+    { interactive: true }
+  );
+  const items = Array.isArray(data?.items) ? data.items : [];
+  return items
+    .filter((c) => !c.deleted)
+    .sort((a, b) => {
+      const aClassroom = String(a.id || '').includes('@group.calendar.google.com') ? 0 : 1;
+      const bClassroom = String(b.id || '').includes('@group.calendar.google.com') ? 0 : 1;
+      return aClassroom - bClassroom || String(a.summary || '').localeCompare(String(b.summary || ''));
+    });
+}
+
+export async function fetchGoogleCalendarEvents(calendarId, { daysBack = 7, daysAhead = 60 } = {}) {
+  const startIso = new Date(Date.now() - daysBack * 86400000).toISOString();
+  const endIso = new Date(Date.now() + daysAhead * 86400000).toISOString();
+  const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(startIso)}&timeMax=${encodeURIComponent(endIso)}&maxResults=50`;
+  const data = await fetchWorkspaceApi(url, { method: 'GET' }, { interactive: true });
+  return Array.isArray(data?.items) ? data.items : [];
 }
 
 export function googleGIconSvg() {

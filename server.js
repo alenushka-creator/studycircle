@@ -587,6 +587,9 @@ app.post('/api/classes/:classId/pull-assignments', requireAuth, async (req, res)
 
     const defaultSubject = VALID_SUBJECTS.includes(req.body?.defaultSubject) ? req.body.defaultSubject : 'Technology';
     const rawFeedUrl = String(req.body?.feedUrl || '').trim();
+    const rawIcsContent = typeof req.body?.icsContent === 'string' ? req.body.icsContent.slice(0, 524288).trim() : '';
+    const directItems = Array.isArray(req.body?.items) ? req.body.items : null;
+    const calendarName = String(req.body?.calendarName || '').trim().slice(0, 60);
     const now = Date.now();
     let imported = [];
 
@@ -594,7 +597,45 @@ app.post('/api/classes/:classId/pull-assignments', requireAuth, async (req, res)
     const existingKeys = new Set(existingSnap.docs.map((d) => `${d.data().title}|${d.data().dueDate}`));
     const existingTitles = new Set(existingSnap.docs.map((d) => d.data().title));
 
-    if (rawFeedUrl) {
+    if (directItems) {
+      const parsedItems = directItems.slice(0, 30).map((item) => {
+        const title = String(item?.title || '').trim().slice(0, 120);
+        if (!title) return null;
+        const details = String(item?.details || `Synced from ${provider}${calendarName ? ` (${calendarName})` : ''}.`).trim().slice(0, 1200);
+        const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(item?.dueDate || ''))
+          ? String(item.dueDate)
+          : new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+        const subject = VALID_SUBJECTS.includes(item?.subject)
+          ? item.subject
+          : inferSubjectFromText(`${calendarName} ${title} ${details}`, defaultSubject);
+        return {
+          subject,
+          title,
+          dueDate,
+          details,
+          sourceLabel: `Synced via ${provider}`,
+          fileName: calendarName ? `${calendarName.slice(0, 60)}.ics` : `${provider.toLowerCase().replace(/\s+/g, '_')}_calendar.ics`
+        };
+      }).filter(Boolean);
+
+      imported = parsedItems
+        .filter((item) => !existingKeys.has(`${item.title}|${item.dueDate}`))
+        .map((item, idx) => ({
+          id: `${classId.toLowerCase()}-gcal-${now}-${idx}`,
+          ...item
+        }));
+    } else if (rawIcsContent) {
+      if (!rawIcsContent.includes('BEGIN:VEVENT')) {
+        return res.status(400).json({ error: 'The uploaded .ics file does not contain any calendar events/assignments.' });
+      }
+      const parsedItems = parseIcsAssignments(rawIcsContent, provider, defaultSubject);
+      imported = parsedItems
+        .filter((item) => !existingKeys.has(`${item.title}|${item.dueDate}`))
+        .map((item, idx) => ({
+          id: `${classId.toLowerCase()}-ics-${now}-${idx}`,
+          ...item
+        }));
+    } else if (rawFeedUrl) {
       const normalizedUrl = rawFeedUrl.replace(/^webcal:\/\//i, 'https://');
       let parsedUrl;
       try {

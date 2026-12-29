@@ -22,8 +22,10 @@ import {
 } from './firebase.js';
 import {
   clearAccessToken,
+  fetchGoogleCalendarEvents,
   googleGIconSvg,
   isGmailApiConfigured,
+  listGoogleCalendars,
   sendGmailInvite
 } from './services/googleAuth.js';
 
@@ -1109,12 +1111,11 @@ function openApiPullModal() {
   const PROVIDER_GUIDES = {
     'Google Classroom': {
       badge: 'Google Classroom',
-      placeholder: 'https://calendar.google.com/calendar/ical/.../basic.ics (or JSON feed URL)',
+      placeholder: 'Optional: paste a public .ics link or Google Apps Script JSON URL',
       steps: [
-        'Open <strong>Google Classroom</strong> → click <strong>Calendar</strong> in the left menu → click the link to open in <strong>Google Calendar</strong>.',
-        'Under <strong>My calendars</strong>, hover over your class calendar → click the three dots (<strong>⋮</strong>) → <strong>Settings and sharing</strong>.',
-        'Scroll to <strong>Integrate calendar</strong> and copy the <strong>Secret address in iCal format</strong> (<code>https://calendar.google.com/.../basic.ics</code>) — or paste a JSON export URL from a Google Apps Script Classroom feed.',
-        'Paste the URL below, choose a fallback subject if needed, and click <strong>Pull Assignments Now</strong> (or leave blank to sync sample Google Classroom assignments).'
+        '<strong>Fastest (Recommended):</strong> Click <strong>Connect Google Classroom Calendar</strong> below. StudyCircle connects directly to your Google Calendar (read-only) so you can pick any of your Google Classroom class calendars—even when Google hides <em>Settings and sharing</em> for student accounts!',
+        '<strong>Why you don\'t see "Settings and sharing":</strong> For students, Google Classroom calendars are read-only, so the 3-dot menu (<strong>⋮</strong>) only shows <em>Settings</em> and hides the secret iCal URL.',
+        '<strong>Alternative (.ics file upload):</strong> In Google Calendar, click the top-right <strong>⚙️ Settings</strong> → <strong>Import &amp; export</strong> → <strong>Export</strong> to download a <code>.zip</code> of your calendars, unzip it, and upload the class <code>.ics</code> file below.'
       ]
     },
     Schoology: {
@@ -1123,8 +1124,8 @@ function openApiPullModal() {
       steps: [
         'Sign in to <strong>Schoology</strong> and click <strong>Calendar</strong> in the top navigation bar.',
         'At the bottom left of the calendar, click <strong>Share Calendar</strong> (gear/export icon) and toggle <strong>Enable Calendar Sharing</strong> on.',
-        'Copy the <strong>iCal feed link</strong> (<code>webcal://...</code> or <code>https://...ics</code>) — or paste a JSON feed exported from your Schoology API bridge.',
-        'Paste the URL below, pick a fallback subject if needed, and click <strong>Pull Assignments Now</strong> (or leave blank to sync sample Schoology assignments).'
+        'Copy the <strong>iCal feed link</strong> (<code>webcal://...</code> or <code>https://...ics</code>) — or download the <code>.ics</code> file and upload it below.',
+        'Paste the URL (or upload the <code>.ics</code> file), choose a fallback subject, and click <strong>Pull Assignments Now</strong> (or leave blank to sync sample Schoology assignments).'
       ]
     }
   };
@@ -1138,6 +1139,10 @@ function openApiPullModal() {
       </ol>
     `;
   };
+
+  let loadedCalendars = [];
+  let pendingIcsContent = '';
+  let pendingIcsFileName = '';
 
   openModal(
     'Pull Assignments via API (Google Classroom & Schoology)',
@@ -1161,10 +1166,42 @@ function openApiPullModal() {
 
         <div id="api-guide-box" class="callout info">${renderGuideHtml('Google Classroom')}</div>
 
+        <div id="api-gcal-section" class="item-card stack-sm" style="background:#F8FAFC">
+          <div class="row-between">
+            <div>
+              <strong style="font-size:.92rem">Direct Google Classroom Sync</strong>
+              <div class="field-hint">Pulls directly from your Google Classroom calendars via Google Calendar API (read-only).</div>
+            </div>
+            <button type="button" id="api-gcal-connect" class="gsi-material-button">
+              ${googleGIconSvg()}
+              <span>Connect Google Classroom Calendar</span>
+            </button>
+          </div>
+          <div id="api-gcal-picker-wrap" class="stack-sm hidden">
+            <div class="field">
+              <label for="api-gcal-select">Choose Your Google Classroom Calendar</label>
+              <select id="api-gcal-select" class="select"></select>
+            </div>
+            <div class="row-between">
+              <span id="api-gcal-hint" class="field-hint">Pulls assignments from the past 7 days through the next 60 days.</span>
+              <button type="button" id="api-gcal-import" class="btn btn-sm btn-primary">📥 Import from Selected Calendar</button>
+            </div>
+          </div>
+        </div>
+
         <div class="field">
-          <label for="api-url">Feed URL (iCal <code>.ics</code> / <code>webcal://</code> or JSON <code>https://</code>)</label>
+          <label for="api-ics-file">Or Upload Exported <code>.ics</code> Calendar File</label>
+          <div class="row">
+            <label for="api-ics-file" class="btn btn-sm btn-secondary" style="cursor:pointer">📂 Choose .ics File</label>
+            <input id="api-ics-file" type="file" accept=".ics,text/calendar" class="sr-only">
+            <span id="api-ics-status" class="field-hint">No file selected</span>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="api-url">Or Paste Feed URL (<code>webcal://</code> / <code>.ics</code> or JSON <code>https://</code>)</label>
           <input id="api-url" class="input" type="text" placeholder="${esc(PROVIDER_GUIDES['Google Classroom'].placeholder)}">
-          <span class="field-hint">Supports iCalendar (<code>.ics</code> / <code>webcal://</code>) feeds directly from Google Classroom or Schoology, or JSON arrays of <code>{ subject, title, dueDate, details }</code>. Leave blank to try built-in sample items.</span>
+          <span class="field-hint">Leave blank (with no file selected) to try built-in sample items for the selected platform.</span>
         </div>
 
         <div id="api-err" class="callout danger hidden" role="alert"></div>
@@ -1177,18 +1214,126 @@ function openApiPullModal() {
     () => {
       const providerSel = document.getElementById('api-provider');
       const guideBox = document.getElementById('api-guide-box');
+      const gcalSection = document.getElementById('api-gcal-section');
       const urlInput = document.getElementById('api-url');
+      const errEl = document.getElementById('api-err');
+
+      const showErr = (msg) => {
+        errEl.textContent = msg;
+        errEl.classList.remove('hidden');
+      };
 
       providerSel.onchange = () => {
         const prov = providerSel.value;
         guideBox.innerHTML = renderGuideHtml(prov);
         urlInput.placeholder = (PROVIDER_GUIDES[prov] || PROVIDER_GUIDES['Google Classroom']).placeholder;
+        gcalSection.classList.toggle('hidden', prov !== 'Google Classroom');
+        errEl.classList.add('hidden');
+      };
+
+      document.getElementById('api-ics-file').onchange = async (e) => {
+        const file = e.target.files?.[0];
+        const statusEl = document.getElementById('api-ics-status');
+        if (!file) {
+          pendingIcsContent = '';
+          pendingIcsFileName = '';
+          statusEl.textContent = 'No file selected';
+          return;
+        }
+        try {
+          pendingIcsContent = await file.text();
+          pendingIcsFileName = file.name;
+          statusEl.textContent = `Ready: ${file.name}`;
+          errEl.classList.add('hidden');
+        } catch {
+          pendingIcsContent = '';
+          statusEl.textContent = 'Could not read file';
+        }
+      };
+
+      const gcalConnectBtn = document.getElementById('api-gcal-connect');
+      gcalConnectBtn.onclick = async () => {
+        errEl.classList.add('hidden');
+        if (!isGmailApiConfigured()) {
+          showErr('Google OAuth Client ID is not configured on this deployment.');
+          return;
+        }
+        gcalConnectBtn.disabled = true;
+        gcalConnectBtn.innerHTML = `${googleGIconSvg()}<span>Connecting...</span>`;
+        try {
+          loadedCalendars = await listGoogleCalendars();
+          if (!loadedCalendars.length) {
+            showErr('No calendars were found on this Google account.');
+            return;
+          }
+          const sel = document.getElementById('api-gcal-select');
+          sel.innerHTML = loadedCalendars.map((c) => {
+            const isGroup = String(c.id || '').includes('@group.calendar.google.com');
+            const label = `${c.summary || c.id}${isGroup ? ' (Class / Group Calendar)' : c.primary ? ' (Primary)' : ''}`;
+            return `<option value="${esc(c.id)}">${esc(label)}</option>`;
+          }).join('');
+          document.getElementById('api-gcal-picker-wrap').classList.remove('hidden');
+          toast(`Loaded ${loadedCalendars.length} Google calendar${loadedCalendars.length === 1 ? '' : 's'}! Pick your class calendar below.`);
+        } catch (err) {
+          showErr(err.message || 'Could not connect to Google Calendar. If you see access_denied, make sure your account is listed as a Test User.');
+        } finally {
+          gcalConnectBtn.disabled = false;
+          gcalConnectBtn.innerHTML = `${googleGIconSvg()}<span>Connect Google Classroom Calendar</span>`;
+        }
+      };
+
+      const gcalImportBtn = document.getElementById('api-gcal-import');
+      gcalImportBtn.onclick = async () => {
+        const calId = document.getElementById('api-gcal-select').value;
+        const calObj = loadedCalendars.find((c) => c.id === calId);
+        if (!calId) return;
+        errEl.classList.add('hidden');
+        gcalImportBtn.disabled = true;
+        gcalImportBtn.textContent = 'Importing...';
+        try {
+          const events = await fetchGoogleCalendarEvents(calId, { daysBack: 7, daysAhead: 60 });
+          const items = events
+            .filter((ev) => ev && ev.status !== 'cancelled' && ev.summary)
+            .map((ev) => {
+              const rawStart = ev.start?.date || ev.start?.dateTime || ev.end?.date || ev.end?.dateTime || '';
+              const dueDate = /^\d{4}-\d{2}-\d{2}/.test(rawStart)
+                ? rawStart.slice(0, 10)
+                : new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+              return {
+                title: String(ev.summary).trim().slice(0, 120),
+                dueDate,
+                details: String(ev.description || `Synced from Google Classroom calendar "${calObj?.summary || 'Class'}".`).trim().slice(0, 1200)
+              };
+            });
+
+          if (!items.length) {
+            showErr(`No assignments or events found in "${calObj?.summary || calId}" for the next 60 days.`);
+            return;
+          }
+
+          const data = await apiFetch(`/api/classes/${encodeURIComponent(state.profile.classId)}/pull-assignments`, {
+            method: 'POST',
+            body: JSON.stringify({
+              provider: 'Google Classroom',
+              defaultSubject: document.getElementById('api-default-subj').value,
+              calendarName: calObj?.summary || '',
+              items
+            })
+          });
+          closeModal();
+          toast(data.message || 'Imported assignments from Google Classroom!');
+          navigate('calendar');
+        } catch (err) {
+          showErr(err.message || 'Could not import events from that calendar.');
+        } finally {
+          gcalImportBtn.disabled = false;
+          gcalImportBtn.textContent = '📥 Import from Selected Calendar';
+        }
       };
 
       document.getElementById('api-cancel').onclick = closeModal;
       document.getElementById('api-pull-form').onsubmit = async (e) => {
         e.preventDefault();
-        const errEl = document.getElementById('api-err');
         const btn = document.getElementById('api-go');
         errEl.classList.add('hidden');
         btn.disabled = true;
@@ -1199,15 +1344,16 @@ function openApiPullModal() {
             body: JSON.stringify({
               provider: providerSel.value,
               defaultSubject: document.getElementById('api-default-subj').value,
-              feedUrl: urlInput.value.trim()
+              icsContent: pendingIcsContent || undefined,
+              calendarName: pendingIcsFileName || undefined,
+              feedUrl: pendingIcsContent ? '' : urlInput.value.trim()
             })
           });
           closeModal();
           toast(data.message || 'Assignments synced!');
           navigate('calendar');
         } catch (err) {
-          errEl.textContent = err.message;
-          errEl.classList.remove('hidden');
+          showErr(err.message);
         } finally {
           btn.disabled = false;
           btn.textContent = '🔄 Pull Assignments Now';
