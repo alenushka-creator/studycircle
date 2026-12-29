@@ -1958,7 +1958,7 @@ function openConfirmGmailSendModal(toEmail, note) {
           <button type="button" id="cinv-back" class="btn btn-secondary">← Cancel &amp; Edit</button>
           <div class="row">
             ${apiReady ? `
-              <button type="button" id="cinv-send-api" class="btn btn-primary">Confirm &amp; Send via Gmail</button>
+              <button type="button" id="cinv-send-api" class="gsi-material-button">${googleGIconSvg()}<span>Confirm &amp; Send via Gmail</span></button>
             ` : `
               <button type="button" id="cinv-open-gmail" class="btn btn-primary">✉️ Open in Gmail</button>
               <button type="button" id="cinv-open-mailto" class="btn btn-secondary">📧 Open Email App</button>
@@ -1994,7 +1994,7 @@ function openConfirmGmailSendModal(toEmail, note) {
           const alertBox = document.getElementById('confirm-inv-alert');
           alertBox.classList.add('hidden');
           apiSendBtn.disabled = true;
-          apiSendBtn.textContent = 'Sending via Gmail...';
+          apiSendBtn.innerHTML = `${googleGIconSvg()}<span>Sending via Gmail...</span>`;
           try {
             await sendGmailInvite({ to: info.cleanTo, subject: info.subject, bodyText: info.bodyText });
             await recordInvitation(info.cleanTo, info.cleanNote, 'gmail_api');
@@ -2007,7 +2007,7 @@ function openConfirmGmailSendModal(toEmail, note) {
             if (fbBtn) fbBtn.onclick = () => launchExternalCompose(info.gmailWebUrl, 'Gmail');
           } finally {
             apiSendBtn.disabled = false;
-            apiSendBtn.textContent = 'Confirm & Send via Gmail';
+            apiSendBtn.innerHTML = `${googleGIconSvg()}<span>Confirm &amp; Send via Gmail</span>`;
           }
         };
       }
