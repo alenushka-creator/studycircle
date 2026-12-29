@@ -112,6 +112,27 @@ function sanitizeAvatar(raw) {
   return '';
 }
 
+function sanitizeLogo(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 180000) return '';
+  if (trimmed.startsWith('data:image/jpeg;base64,') || trimmed.startsWith('data:image/png;base64,') || trimmed.startsWith('data:image/webp;base64,') || trimmed.startsWith('https://')) {
+    return trimmed;
+  }
+  return '';
+}
+
+function getClassAdminIds(classData) {
+  if (!classData) return [];
+  const raw = Array.isArray(classData.adminIds) ? classData.adminIds : [];
+  const set = new Set(raw.filter((id) => typeof id === 'string' && id.trim().length > 0));
+  if (typeof classData.createdBy === 'string' && classData.createdBy.trim().length > 0) {
+    set.add(classData.createdBy);
+  }
+  return Array.from(set);
+}
+
 async function seedStarterClassContent(classId, creatorUid, creatorName) {
   const now = Date.now();
   const batch = adminDb.batch();
@@ -201,16 +222,21 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'studycircle' });
 });
 
-// Create a brand-new class with a special class code and join it
+// Create a brand-new class with custom school name, optional school logo, and creator as Admin
 app.post('/api/classes/create', requireAuth, async (req, res) => {
   try {
     const className = String(req.body?.className || '').trim().slice(0, 60);
+    const schoolName = String(req.body?.schoolName || '').trim().slice(0, 80);
+    const schoolLogoUrl = sanitizeLogo(req.body?.schoolLogoUrl || '');
     const rawCode = String(req.body?.classCode || '').trim().toUpperCase();
     const displayName = String(req.body?.displayName || req.user.name || 'Student').trim().slice(0, 40);
     const avatarColor = HEX_COLOR_RE.test(req.body?.avatarColor) ? req.body.avatarColor : '#0D7377';
     const avatarUrl = sanitizeAvatar(req.body?.avatarUrl || req.user.picture || '');
     const statusText = String(req.body?.statusText || 'Online — Ready to collaborate').trim().slice(0, 80);
 
+    if (schoolName.length < 2) {
+      return res.status(400).json({ error: 'Please enter a school name (at least 2 characters).' });
+    }
     if (className.length < 2) {
       return res.status(400).json({ error: 'Please enter a class name (at least 2 characters).' });
     }
@@ -227,8 +253,12 @@ app.post('/api/classes/create', requireAuth, async (req, res) => {
     await classRef.set({
       classId,
       name: className,
+      schoolName,
+      schoolLogoUrl,
+      adminIds: [req.user.uid],
       createdBy: req.user.uid,
-      createdAt: now
+      createdAt: now,
+      updatedAt: now
     });
 
     await adminDb.collection('users').doc(req.user.uid).set({
@@ -245,7 +275,7 @@ app.post('/api/classes/create', requireAuth, async (req, res) => {
     }, { merge: true });
 
     await seedStarterClassContent(classId, req.user.uid, displayName);
-    return res.status(201).json({ classId, name: className });
+    return res.status(201).json({ classId, name: className, schoolName, schoolLogoUrl, adminIds: [req.user.uid] });
   } catch (err) {
     console.error('POST /api/classes/create error:', err);
     return res.status(500).json({ error: 'Could not create class right now.' });
@@ -272,9 +302,13 @@ app.post('/api/classes/join', requireAuth, async (req, res) => {
     if (!classSnap.exists && classId === 'OAK-7B-2026') {
       await classRef.set({
         classId,
-        name: 'Class 7B — Oakridge Middle School',
+        name: 'Class 7B',
+        schoolName: 'Oakridge Middle School',
+        schoolLogoUrl: '',
+        adminIds: [req.user.uid],
         createdBy: req.user.uid,
-        createdAt: now
+        createdAt: now,
+        updatedAt: now
       });
       await seedStarterClassContent(classId, req.user.uid, displayName);
       classSnap = await classRef.get();
@@ -327,10 +361,136 @@ app.post('/api/classes/join', requireAuth, async (req, res) => {
       }
     }
 
-    return res.json({ classId, name: classSnap.data().name });
+    const classData = classSnap.data();
+    return res.json({ classId, name: classData.name, schoolName: classData.schoolName || '' });
   } catch (err) {
     console.error('POST /api/classes/join error:', err);
     return res.status(500).json({ error: 'Could not join class right now.' });
+  }
+});
+
+// Update class school branding (school name, class name, school logo) — Class Admins only
+app.patch('/api/classes/:classId/branding', requireAuth, async (req, res) => {
+  try {
+    const classId = String(req.params.classId || '').trim().toUpperCase();
+    if (!CLASS_CODE_RE.test(classId)) {
+      return res.status(400).json({ error: 'Invalid class code.' });
+    }
+
+    const userSnap = await adminDb.collection('users').doc(req.user.uid).get();
+    if (!userSnap.exists || userSnap.data()?.classId !== classId) {
+      return res.status(403).json({ error: 'You must be a member of this class to update branding.' });
+    }
+
+    const classRef = adminDb.collection('classes').doc(classId);
+    const classSnap = await classRef.get();
+    if (!classSnap.exists) {
+      return res.status(404).json({ error: 'Class not found.' });
+    }
+
+    const classData = classSnap.data();
+    const adminIds = getClassAdminIds(classData);
+    if (!adminIds.includes(req.user.uid)) {
+      return res.status(403).json({ error: 'Only class admins can customize the school name and logo.' });
+    }
+
+    const schoolName = String(req.body?.schoolName ?? classData.schoolName ?? '').trim().slice(0, 80);
+    const name = String(req.body?.className ?? classData.name ?? '').trim().slice(0, 60);
+    if (schoolName.length < 2) {
+      return res.status(400).json({ error: 'School name must be at least 2 characters.' });
+    }
+    if (name.length < 2) {
+      return res.status(400).json({ error: 'Class name must be at least 2 characters.' });
+    }
+
+    let schoolLogoUrl = classData.schoolLogoUrl || '';
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'schoolLogoUrl')) {
+      const rawLogo = req.body.schoolLogoUrl;
+      if (rawLogo === '' || rawLogo === null) {
+        schoolLogoUrl = '';
+      } else {
+        const cleaned = sanitizeLogo(rawLogo);
+        if (!cleaned) {
+          return res.status(400).json({ error: 'Please upload a valid PNG, JPG, or WebP logo image (under 180 KB).' });
+        }
+        schoolLogoUrl = cleaned;
+      }
+    }
+
+    const updatedAt = Date.now();
+    await classRef.update({
+      name,
+      schoolName,
+      schoolLogoUrl,
+      adminIds,
+      updatedAt
+    });
+
+    return res.json({ classId, name, schoolName, schoolLogoUrl, updatedAt });
+  } catch (err) {
+    console.error('PATCH /api/classes/:classId/branding error:', err);
+    return res.status(500).json({ error: 'Could not save school branding right now.' });
+  }
+});
+
+// Designate or remove a Class Admin (promote Participant -> Admin, or demote Admin -> Participant)
+app.post('/api/classes/:classId/admins', requireAuth, async (req, res) => {
+  try {
+    const classId = String(req.params.classId || '').trim().toUpperCase();
+    if (!CLASS_CODE_RE.test(classId)) {
+      return res.status(400).json({ error: 'Invalid class code.' });
+    }
+
+    const callerSnap = await adminDb.collection('users').doc(req.user.uid).get();
+    if (!callerSnap.exists || callerSnap.data()?.classId !== classId) {
+      return res.status(403).json({ error: 'You must be a member of this class to manage admins.' });
+    }
+
+    const classRef = adminDb.collection('classes').doc(classId);
+    const classSnap = await classRef.get();
+    if (!classSnap.exists) {
+      return res.status(404).json({ error: 'Class not found.' });
+    }
+
+    const classData = classSnap.data();
+    const currentAdmins = getClassAdminIds(classData);
+    if (!currentAdmins.includes(req.user.uid)) {
+      return res.status(403).json({ error: 'Only class admins can manage class admin roles.' });
+    }
+
+    const targetUid = String(req.body?.targetUid || '').trim();
+    const makeAdmin = Boolean(req.body?.makeAdmin);
+    if (!targetUid || targetUid.length > 128) {
+      return res.status(400).json({ error: 'Please specify a valid class member.' });
+    }
+
+    const targetSnap = await adminDb.collection('users').doc(targetUid).get();
+    if (!targetSnap.exists || targetSnap.data()?.classId !== classId) {
+      return res.status(404).json({ error: 'That user is not a member of this class.' });
+    }
+
+    const nextSet = new Set(currentAdmins);
+    if (makeAdmin) {
+      if (nextSet.size >= 25 && !nextSet.has(targetUid)) {
+        return res.status(400).json({ error: 'Maximum of 25 class admins reached.' });
+      }
+      nextSet.add(targetUid);
+    } else {
+      if (targetUid === classData.createdBy) {
+        return res.status(400).json({ error: 'The class creator remains a Class Admin.' });
+      }
+      nextSet.delete(targetUid);
+      if (nextSet.size === 0) {
+        return res.status(400).json({ error: 'Every class must have at least one Class Admin.' });
+      }
+    }
+
+    const adminIds = Array.from(nextSet);
+    await classRef.update({ adminIds, updatedAt: Date.now() });
+    return res.json({ classId, adminIds });
+  } catch (err) {
+    console.error('POST /api/classes/:classId/admins error:', err);
+    return res.status(500).json({ error: 'Could not update class role right now.' });
   }
 });
 

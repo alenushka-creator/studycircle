@@ -11,7 +11,8 @@ A collaborative classroom web application where students join via a special clas
 - **Technology**
 
 ## Core Features
-- **Google Sign-In & Special Class-Code Signup:** Join an existing class with a code (e.g., `OAK-7B-2026`) or create a new class code to share with classmates.
+- **Google Sign-In & Special Class-Code Signup:** Join an existing class with a code (e.g., `OAK-7B-2026`) or create a new class with a custom school name, optional school logo, and class code.
+- **School Branding & Class Roles (Admins & Participants):** The class creator automatically becomes a **Class Admin** and can designate other classmates as Admins. Class Admins can customize the school name, upload or change the school logo (shown live in the sidebar, topbar, and invites), manage Admin/Participant roles, and moderate class items.
 - **Invite Friends by Email & Link:** Share a pre-filled email notification (via Gmail API with explicit confirmation, Gmail Web, or your default email app) containing your special class code and a direct `?code=...` join link, and track when invited friends join the class.
 - **Custom Avatar Upload:** Upload and crop a profile photo (or pick a color preset) displayed across the online roster, profile card, and live chat.
 - **Shared Assignment Calendar:** Switch between Calendar and List views, filter by subject or source, upload assignments directly, or sync assignments via the Classroom API connector (`/api/classes/:classId/pull-assignments`).

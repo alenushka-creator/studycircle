@@ -20,15 +20,19 @@
     },
     "Classroom": {
       "title": "Classroom",
-      "description": "Class workspace identified by a special join code (server-managed).",
+      "description": "Class workspace identified by a special join code, with customizable school branding and designated class admins (server-managed).",
       "type": "object",
       "properties": {
         "classId": { "type": "string", "pattern": "^[A-Z0-9-]{4,20}$" },
         "name": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "schoolName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "schoolLogoUrl": { "type": "string", "maxLength": 180000 },
+        "adminIds": { "type": "array", "items": { "type": "string", "maxLength": 128 } },
         "createdBy": { "type": "string", "maxLength": 128 },
-        "createdAt": { "type": "number" }
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
       },
-      "required": ["classId", "name", "createdBy", "createdAt"]
+      "required": ["classId", "name", "schoolName", "adminIds", "createdBy", "createdAt"]
     },
     "Assignment": {
       "title": "Class Assignment",

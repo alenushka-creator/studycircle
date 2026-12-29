@@ -15,10 +15,10 @@
   <div class="app-shell">
     <aside id="sidebar" class="sidebar" aria-label="Class navigation">
       <div class="sidebar-brand">
-        <div class="brand-logo" aria-hidden="true">SC</div>
-        <div>
-          <div class="brand-title">StudyCircle</div>
-          <div id="sb-class-label" class="brand-sub">Class Collaboration</div>
+        <div id="sb-brand-logo" class="brand-logo" aria-hidden="true">SC</div>
+        <div style="min-width:0">
+          <div id="sb-brand-title" class="brand-title ellipsis">StudyCircle</div>
+          <div id="sb-class-label" class="brand-sub ellipsis">Class Collaboration</div>
         </div>
       </div>
 
@@ -41,6 +41,7 @@
           <div class="online-empty">Sign in and join a class to see who is online.</div>
         </div>
         <button type="button" id="btn-sb-invite" class="btn btn-sm btn-sidebar-ghost hidden" style="width:100%;margin-top:8px">✉️ Invite Friends</button>
+        <button type="button" id="btn-sb-settings" class="btn btn-sm btn-sidebar-ghost hidden" style="width:100%;margin-top:6px">🏫 School &amp; Admins</button>
       </section>
 
       <div class="sidebar-footer">
@@ -57,8 +58,11 @@
               <div id="sb-user-avatar" class="avatar">ST</div>
               <span class="presence-dot" title="Online"></span>
             </div>
-            <div style="min-width:0">
-              <div id="sb-user-name" class="ellipsis" style="font-weight:700;font-size:.88rem">Student</div>
+            <div style="min-width:0;flex:1">
+              <div class="row" style="gap:6px;flex-wrap:nowrap">
+                <div id="sb-user-name" class="ellipsis" style="font-weight:700;font-size:.88rem">Student</div>
+                <span id="sb-user-role" class="role-badge on-dark hidden">Participant</span>
+              </div>
               <div id="sb-user-status" class="ellipsis" style="font-size:.73rem;color:var(--on-dark-muted)">Online</div>
             </div>
           </div>
@@ -72,20 +76,25 @@
 
     <div class="main-column">
       <header class="topbar">
-        <div class="row" style="min-width:0">
+        <div class="row" style="min-width:0;gap:10px">
           <button type="button" id="btn-menu-toggle" class="menu-toggle" aria-label="Open menu">☰</button>
+          <div id="topbar-school-logo" class="topbar-school-logo hidden" aria-hidden="true"></div>
           <div style="min-width:0">
-            <h1 id="topbar-title" class="topbar-title">Shared Assignment Calendar</h1>
+            <div class="row" style="gap:8px">
+              <h1 id="topbar-title" class="topbar-title">Shared Assignment Calendar</h1>
+              <span id="topbar-school-badge" class="school-banner-pill hidden"></span>
+            </div>
             <p id="topbar-sub" class="topbar-sub">Upload class assignments or pull from classroom feeds across all 6 subjects</p>
           </div>
         </div>
 
         <div class="row" id="topbar-controls">
-          <button type="button" id="btn-online-pill" class="online-pill hidden" title="See who is online in your class">
+          <button type="button" id="btn-online-pill" class="online-pill hidden" title="See classmates and roles in your class">
             <span class="live-pulse" aria-hidden="true"></span>
             <span id="top-online-label">1 online</span>
           </button>
           <button type="button" id="btn-top-signin" class="btn btn-sm btn-primary">Sign in with Google</button>
+          <button type="button" id="btn-top-settings" class="btn btn-sm btn-secondary hidden">⚙️ School &amp; Admins</button>
           <button type="button" id="btn-top-invite" class="btn btn-sm btn-warm hidden">✉️ Invite Friends</button>
           <button type="button" id="btn-top-class" class="btn btn-sm btn-secondary hidden">🔑 Class Code</button>
           <button type="button" id="btn-top-upload" class="btn btn-sm btn-primary hidden">+ Upload Assignment</button>
@@ -98,7 +107,7 @@
       <main id="app-main" class="content-area" tabindex="-1"></main>
 
       <footer class="app-footer">
-        <span><strong>StudyCircle</strong> · Greek · Math · History · ELA · Science · Technology</span>
+        <span id="footer-brand-label"><strong>StudyCircle</strong> · Greek · Math · History · ELA · Science · Technology</span>
         <span id="footer-class-hint">Share your class code with classmates to collaborate live.</span>
       </footer>
     </div>

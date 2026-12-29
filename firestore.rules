@@ -1,21 +1,21 @@
 rules_version = '2';
 
 // Assumed Data Model:
-// - Collection classes (ID: special class code ^[A-Z0-9-]{4,20}$) -> fields: classId (string), name (string <= 60), createdBy (string <= 128), createdAt (number). Server-managed via Firebase Admin SDK.
-// - Collection users (ID: Firebase Auth uid) -> PII-free student profile: uid (string, immutable), displayName (string 1..40), avatarUrl (string <= 120000, https or image data URL), avatarColor (hex string), statusText (string <= 80), classId (string, immutable by client, set via server class-code join/create), isOnline (bool), lastSeen (number), completedAssignmentIds (list <= 200 unique IDs), updatedAt (number).
-// - Collection assignments (ID: auto/seeded) -> fields: classId (immutable), ownerId (immutable), subject (enum 6 subjects), title (2..120), dueDate (YYYY-MM-DD), details (<= 1200), sourceType (upload|api, immutable; client create upload only), sourceLabel (<= 80, immutable), fileName (<= 120), fileSizeKb (number >= 0), docId (<= 128), createdAt (number, immutable).
+// - Collection classes (ID: special class code ^[A-Z0-9-]{4,20}$) -> fields: classId (string), name (string 2..60), schoolName (string 1..80), schoolLogoUrl (string <= 180000, https or image data URL), adminIds (list 1..25 UIDs), createdBy (string <= 128), createdAt (number), updatedAt (number). Server-managed via Firebase Admin SDK (class creation, school branding, and admin role management).
+// - Collection users (ID: Firebase Auth uid) -> PII-free student profile: uid (string, immutable), displayName (string 1..40), avatarUrl (string <= 120000, https or image data URL), avatarColor (hex string), statusText (string <= 80), classId (string, immutable by client, set via server class-code join/create), isOnline (bool), lastSeen (number), completedAssignmentIds (list <= 200 unique string IDs, total joined size <= 10000), updatedAt (number).
+// - Collection assignments (ID: auto/seeded) -> fields: classId (immutable), ownerId (immutable), subject (enum 6 subjects), title (2..120), dueDate (YYYY-MM-DD), details (<= 1200), sourceType (upload|api, immutable; client create upload only), sourceLabel ('Uploaded by ' + caller displayName on client create, immutable), fileName (<= 120), fileSizeKb (number >= 0), docId (<= 128), createdAt (number, immutable).
 // - Collection messages (ID: auto/seeded) -> fields: classId, ownerId, channel (All Class + 6 subjects), authorName (matches caller displayName), authorColor (matches caller avatarColor), authorAvatar (matches caller avatarUrl), text (1..500), createdAt (number). Immutable once posted.
-// - Collection documents (ID: auto/seeded) -> fields: classId (immutable), ownerId (immutable), subject (enum), title (2..120), content (<= 25000), updatedByUid (caller uid), updatedByName (matches caller displayName), updatedAt (number), history (list <= 20).
+// - Collection documents (ID: auto/seeded) -> fields: classId (immutable), ownerId (immutable), subject (enum, immutable on update), title (2..120), content (<= 25000), updatedByUid (caller uid), updatedByName (matches caller displayName), updatedAt (number), history (list <= 20, history[0] validated and attributed to caller).
 // - Collection whiteboards (ID: auto/seeded) -> fields: classId (immutable), ownerId (immutable), subject (enum, immutable for non-owners), title (2..100, immutable for non-owners), template (blank|fractions|foodweb|tech), strokes (list <= 400), updatedByUid (caller uid), updatedByName (matches caller displayName), updatedAt (number).
 // - Collection invitations (ID: auto) -> PII-protected inviter-only records: classId, className (1..60), ownerId (inviter uid), inviterName (matches caller displayName), inviteeEmail (valid email <= 254), note (<= 240), status (pending on create; accepted via server Admin SDK), deliveryMethod (gmail_api|email_link|copied_link), createdAt (number).
 //
 // Access Matrix:
-// - classes/{classId}: get -> class member only; list/create/update/delete -> server only (false).
+// - classes/{classId}: get -> class member only; list/create/update/delete -> server only (false; branding & admin roles managed via authenticated server endpoints checking adminIds/createdBy).
 // - users/{userId}: get -> owner OR same-class member; list -> same-class member (requires where('classId', '==', callerClassId)); create -> server only (false); update -> owner only with uid & classId immutable; delete -> owner only.
-// - assignments/{assignmentId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid, sourceType == 'upload'); update/delete -> same-class member AND ownerId == auth.uid.
-// - messages/{messageId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid, attribution matches caller profile); update -> false; delete -> same-class member AND ownerId == auth.uid.
-// - documents/{docId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid); update -> same-class member (classId & ownerId immutable, updatedByUid == auth.uid); delete -> same-class member AND ownerId == auth.uid.
-// - whiteboards/{boardId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid); update -> same-class member (classId & ownerId immutable; title & subject immutable for non-owners); delete -> same-class member AND ownerId == auth.uid.
+// - assignments/{assignmentId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid, sourceType == 'upload', sourceLabel matches caller); update -> same-class member AND ownerId == auth.uid; delete -> same-class member AND (ownerId == auth.uid OR class admin).
+// - messages/{messageId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid, attribution matches caller profile); update -> false; delete -> same-class member AND (ownerId == auth.uid OR class admin).
+// - documents/{docId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid); update -> same-class member (classId, ownerId, subject immutable; updatedByUid == auth.uid); delete -> same-class member AND (ownerId == auth.uid OR class admin).
+// - whiteboards/{boardId}: get/list -> same-class member; create -> same-class member (ownerId == auth.uid); update -> same-class member (classId & ownerId immutable; title & subject immutable for non-owners); delete -> same-class member AND (ownerId == auth.uid OR class admin).
 // - invitations/{inviteId}: get/list -> inviter (ownerId == auth.uid) ONLY (protects inviteeEmail PII from classmates); create -> same-class member (ownerId == auth.uid, status == 'pending'); update -> server only (false); delete -> inviter (ownerId == auth.uid).
 
 service cloud.firestore {
@@ -48,6 +48,15 @@ service cloud.firestore {
     function classExists(classId) {
       return classId is string
         && exists(/databases/$(database)/documents/classes/$(classId));
+    }
+
+    function isClassAdmin(classId) {
+      return isClassMember(classId)
+        && classExists(classId)
+        && (
+          request.auth.uid in get(/databases/$(database)/documents/classes/$(classId)).data.get('adminIds', [])
+          || get(/databases/$(database)/documents/classes/$(classId)).data.get('createdBy', '') == request.auth.uid
+        );
     }
 
     function hasRequiredFields(fields) {
@@ -113,7 +122,9 @@ service cloud.firestore {
         && data.updatedAt is number && data.updatedAt >= 0
         && data.get('completedAssignmentIds', []) is list
         && data.get('completedAssignmentIds', []).size() <= 200
-        && data.get('completedAssignmentIds', []).toSet().size() == data.get('completedAssignmentIds', []).size();
+        && data.get('completedAssignmentIds', []).toSet().size() == data.get('completedAssignmentIds', []).size()
+        && (data.get('completedAssignmentIds', []).size() == 0
+          || data.get('completedAssignmentIds', []).join(',').size() <= 10000);
     }
 
     function isValidAssignment(data) {
@@ -160,9 +171,11 @@ service cloud.firestore {
         && data.get('history', []) is list && data.get('history', []).size() <= 20
         && (data.get('history', []).size() == 0
           || (data.history[0] is map
+            && data.history[0].keys().hasAll(['time', 'author', 'note'])
             && data.history[0].keys().hasOnly(['time', 'author', 'note'])
-            && data.history[0].time is number
-            && data.history[0].author is string && data.history[0].author.size() <= 40
+            && data.history[0].time is number && data.history[0].time >= 0
+            && data.history[0].author is string && data.history[0].author.size() >= 1 && data.history[0].author.size() <= 40
+            && data.history[0].author == callerProfile().displayName
             && data.history[0].note is string && data.history[0].note.size() <= 120));
     }
 
@@ -216,13 +229,14 @@ service cloud.firestore {
         && classExists(request.resource.data.classId)
         && request.resource.data.ownerId == request.auth.uid
         && request.resource.data.sourceType == 'upload'
+        && request.resource.data.sourceLabel == 'Uploaded by ' + callerProfile().displayName
         && isValidAssignment(request.resource.data);
       allow update: if isClassMember(resource.data.classId)
         && resource.data.ownerId == request.auth.uid
         && isValidAssignment(request.resource.data)
         && areImmutableFieldsUnchanged(['classId', 'ownerId', 'sourceType', 'sourceLabel', 'createdAt']);
       allow delete: if isClassMember(resource.data.classId)
-        && resource.data.ownerId == request.auth.uid;
+        && (resource.data.ownerId == request.auth.uid || isClassAdmin(resource.data.classId));
     }
 
     match /messages/{messageId} {
@@ -237,7 +251,7 @@ service cloud.firestore {
         && isValidMessage(request.resource.data);
       allow update: if false;
       allow delete: if isClassMember(resource.data.classId)
-        && resource.data.ownerId == request.auth.uid;
+        && (resource.data.ownerId == request.auth.uid || isClassAdmin(resource.data.classId));
     }
 
     match /documents/{docId} {
@@ -253,9 +267,9 @@ service cloud.firestore {
         && request.resource.data.updatedByUid == request.auth.uid
         && request.resource.data.updatedByName == callerProfile().displayName
         && isValidDocument(request.resource.data)
-        && areImmutableFieldsUnchanged(['classId', 'ownerId']);
+        && areImmutableFieldsUnchanged(['classId', 'ownerId', 'subject']);
       allow delete: if isClassMember(resource.data.classId)
-        && resource.data.ownerId == request.auth.uid;
+        && (resource.data.ownerId == request.auth.uid || isClassAdmin(resource.data.classId));
     }
 
     match /whiteboards/{boardId} {
@@ -274,7 +288,7 @@ service cloud.firestore {
         && areImmutableFieldsUnchanged(['classId', 'ownerId'])
         && (resource.data.ownerId == request.auth.uid || areImmutableFieldsUnchanged(['title', 'subject']));
       allow delete: if isClassMember(resource.data.classId)
-        && resource.data.ownerId == request.auth.uid;
+        && (resource.data.ownerId == request.auth.uid || isClassAdmin(resource.data.classId));
     }
 
     match /invitations/{inviteId} {

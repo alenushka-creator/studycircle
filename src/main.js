@@ -193,6 +193,87 @@ function resizeAvatarFile(file) {
   });
 }
 
+function resizeLogoFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read selected logo file.'));
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Please choose a valid PNG, JPG, or WebP logo image.'));
+      img.onload = () => {
+        const maxSide = 192;
+        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        let dataUrl = canvas.toDataURL('image/png');
+        if (dataUrl.length > 165000) {
+          dataUrl = canvas.toDataURL('image/webp', 0.88);
+        }
+        if (dataUrl.length > 165000) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+        }
+        if (dataUrl.length > 175000) {
+          reject(new Error('Logo image is still too large after resizing. Please try a simpler PNG or JPG logo.'));
+          return;
+        }
+        resolve(dataUrl);
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function getClassAdminIds(cls = state.classroom) {
+  if (!cls) return [];
+  const raw = Array.isArray(cls.adminIds) ? cls.adminIds : [];
+  const set = new Set(raw.filter((id) => typeof id === 'string' && id.trim().length > 0));
+  if (typeof cls.createdBy === 'string' && cls.createdBy.trim().length > 0) {
+    set.add(cls.createdBy);
+  }
+  return Array.from(set);
+}
+
+function isUidClassCreator(uid, cls = state.classroom) {
+  return Boolean(uid && cls?.createdBy === uid);
+}
+
+function isUidClassAdmin(uid, cls = state.classroom) {
+  return Boolean(uid && getClassAdminIds(cls).includes(uid));
+}
+
+function isCurrentUserAdmin() {
+  return Boolean(state.user && isUidClassAdmin(state.user.uid));
+}
+
+function getClassSchoolName(cls = state.classroom) {
+  if (!cls) return '';
+  if (cls.schoolName && String(cls.schoolName).trim()) return String(cls.schoolName).trim();
+  if (cls.classId === 'OAK-7B-2026') return 'Oakridge Middle School';
+  return '';
+}
+
+function roleBadgeHtml(uid, { onDark = false, compact = false } = {}) {
+  const creator = isUidClassCreator(uid);
+  const admin = isUidClassAdmin(uid);
+  const darkCls = onDark ? ' on-dark' : '';
+  if (creator) {
+    return `<span class="role-badge creator${darkCls}" title="Class Creator & Admin">${compact ? 'Admin' : '★ Creator · Admin'}</span>`;
+  }
+  if (admin) {
+    return `<span class="role-badge admin${darkCls}" title="Class Admin">${compact ? 'Admin' : '🛡️ Admin'}</span>`;
+  }
+  return `<span class="role-badge participant${darkCls}" title="Class Participant">Participant</span>`;
+}
+
 function toast(msg, warn = false) {
   const el = document.createElement('div');
   el.className = `toast${warn ? ' warn' : ''}`;
@@ -311,6 +392,8 @@ function attachClassSubscriptions(classId) {
     (snap) => {
       state.classroom = snap.exists() ? snap.data() : { classId, name: classId };
       renderChrome();
+      renderClassRolesInModal();
+      if (state.view === 'chat') renderActiveView();
     },
     (err) => handleFirestoreError(err, OperationType.GET, `classes/${classId}`)
   ));
@@ -321,6 +404,7 @@ function attachClassSubscriptions(classId) {
       state.members = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
         .sort((a, b) => Number(isMemberOnline(b)) - Number(isMemberOnline(a)) || (a.displayName || '').localeCompare(b.displayName || ''));
       renderChrome();
+      renderClassRolesInModal();
       if (state.view === 'chat') renderActiveView();
     },
     (err) => handleFirestoreError(err, OperationType.LIST, 'users')
@@ -393,12 +477,19 @@ function attachClassSubscriptions(classId) {
 function renderChrome() {
   const signedIn = Boolean(state.user);
   const hasClass = Boolean(state.profile?.classId);
+  const isAdmin = hasClass && isCurrentUserAdmin();
+  const schoolName = hasClass ? getClassSchoolName() : '';
+  const schoolLogoUrl = hasClass ? (state.classroom?.schoolLogoUrl || '') : '';
 
   document.getElementById('sb-auth-signed-out').classList.toggle('hidden', signedIn);
   document.getElementById('sb-auth-signed-in').classList.toggle('hidden', !signedIn);
   document.getElementById('btn-top-signin').classList.toggle('hidden', signedIn);
+  document.getElementById('btn-top-settings').classList.toggle('hidden', !isAdmin);
   document.getElementById('btn-top-invite').classList.toggle('hidden', !hasClass);
   document.getElementById('btn-sb-invite').classList.toggle('hidden', !hasClass);
+  const sbSettingsBtn = document.getElementById('btn-sb-settings');
+  sbSettingsBtn.classList.toggle('hidden', !hasClass);
+  sbSettingsBtn.textContent = isAdmin ? '⚙️ School & Admins' : '🏫 School & Roles';
   document.getElementById('btn-top-class').classList.toggle('hidden', !signedIn);
   document.getElementById('btn-top-upload').classList.toggle('hidden', !hasClass);
   document.getElementById('btn-top-api').classList.toggle('hidden', !hasClass);
@@ -409,12 +500,48 @@ function renderChrome() {
     document.getElementById('sb-open-browser-link').href = getStandaloneUrl();
   }
 
+  // Customized school logo & school name in sidebar and topbar
+  const sbBrandLogo = document.getElementById('sb-brand-logo');
+  if (schoolLogoUrl) {
+    sbBrandLogo.classList.add('has-logo');
+    sbBrandLogo.innerHTML = `<img src="${esc(schoolLogoUrl)}" alt="${esc(schoolName || 'School')} logo">`;
+  } else {
+    sbBrandLogo.classList.remove('has-logo');
+    sbBrandLogo.textContent = 'SC';
+  }
+
+  document.getElementById('sb-brand-title').textContent = schoolName || 'StudyCircle';
+
   const classLabel = state.classroom?.name
     ? `${state.classroom.name} · ${state.profile.classId}`
     : state.profile?.classId
       ? `Class ${state.profile.classId}`
       : 'Join with Class Code';
   document.getElementById('sb-class-label').textContent = classLabel;
+
+  const topLogo = document.getElementById('topbar-school-logo');
+  if (schoolLogoUrl) {
+    topLogo.innerHTML = `<img src="${esc(schoolLogoUrl)}" alt="${esc(schoolName || 'School')} logo">`;
+    topLogo.classList.remove('hidden');
+  } else {
+    topLogo.classList.add('hidden');
+    topLogo.textContent = '';
+  }
+
+  const topSchoolBadge = document.getElementById('topbar-school-badge');
+  if (schoolName) {
+    topSchoolBadge.textContent = `🏫 ${schoolName}`;
+    topSchoolBadge.title = `${schoolName} · ${state.classroom?.name || state.profile.classId}`;
+    topSchoolBadge.classList.remove('hidden');
+  } else {
+    topSchoolBadge.classList.add('hidden');
+    topSchoolBadge.textContent = '';
+  }
+
+  const footerBrand = document.getElementById('footer-brand-label');
+  footerBrand.innerHTML = schoolName
+    ? `<strong>${esc(schoolName)}</strong> · StudyCircle · Greek · Math · History · ELA · Science · Technology`
+    : '<strong>StudyCircle</strong> · Greek · Math · History · ELA · Science · Technology';
 
   document.getElementById('badge-asg-count').textContent = String(state.assignments.length);
   document.getElementById('badge-chat-count').textContent = String(state.messages.length);
@@ -431,6 +558,16 @@ function renderChrome() {
     const sbAv = document.getElementById('sb-user-avatar');
     sbAv.style.background = avatarColor;
     sbAv.innerHTML = avatarUrl ? `<img src="${esc(avatarUrl)}" alt="Your avatar">` : esc(initials(displayName));
+
+    const sbRole = document.getElementById('sb-user-role');
+    if (hasClass) {
+      const creator = isUidClassCreator(state.user.uid);
+      sbRole.className = `role-badge on-dark ${creator ? 'creator' : isAdmin ? 'admin' : 'participant'}`;
+      sbRole.textContent = isAdmin ? 'Admin' : 'Participant';
+      sbRole.title = creator ? 'Class Creator & Admin' : isAdmin ? 'Class Admin' : 'Class Participant';
+    } else {
+      sbRole.className = 'role-badge on-dark hidden';
+    }
   }
 
   const onlineMembers = state.members.filter(isMemberOnline);
@@ -446,14 +583,18 @@ function renderChrome() {
     onlineList.innerHTML = state.members.map((m) => {
       const online = isMemberOnline(m);
       const isMe = state.user && m.uid === state.user.uid;
+      const memberIsAdmin = isUidClassAdmin(m.uid);
       return `
         <div class="online-person">
           <div class="avatar-wrap">
             ${avatarHtml(m, 'sm')}
             <span class="presence-dot ${online ? '' : 'offline'}"></span>
           </div>
-          <div style="min-width:0">
-            <div class="ellipsis" style="font-weight:600">${esc(m.displayName)}${isMe ? ' (You)' : ''}</div>
+          <div style="min-width:0;flex:1">
+            <div class="row" style="gap:5px;flex-wrap:nowrap">
+              <div class="ellipsis" style="font-weight:600">${esc(m.displayName)}${isMe ? ' (You)' : ''}</div>
+              ${memberIsAdmin ? roleBadgeHtml(m.uid, { onDark: true, compact: true }) : ''}
+            </div>
             <div class="ellipsis" style="font-size:.7rem;color:var(--on-dark-muted)">${esc(online ? (m.statusText || 'Online') : 'Offline')}</div>
           </div>
         </div>
@@ -569,6 +710,7 @@ function openClassAndProfileModal(initialTab = 'join') {
   let activeTab = initialTab;
   let pendingAvatar = p.avatarUrl || u.photoURL || '';
   let pendingColor = p.avatarColor || '#0D7377';
+  let pendingSchoolLogo = '';
 
   openModal(
     p.classId ? 'Your Profile, Avatar & Class Code' : 'Join or Create a Class',
@@ -618,12 +760,30 @@ function openClassAndProfileModal(initialTab = 'join') {
 
           <div id="pf-create-fields" class="stack-sm ${activeTab !== 'create' ? 'hidden' : ''}">
             <div class="field">
+              <label for="pf-new-school">School Name</label>
+              <input id="pf-new-school" class="input" maxlength="80" placeholder="e.g., Oakridge Middle School">
+            </div>
+            <div class="field">
               <label for="pf-new-name">Class Name</label>
               <input id="pf-new-name" class="input" maxlength="60" placeholder="e.g., Grade 7 Homeroom B">
             </div>
             <div class="field">
               <label for="pf-new-code">Custom Class Code (optional)</label>
               <input id="pf-new-code" class="input mono" maxlength="20" placeholder="Leave blank to auto-generate (e.g., ROOM-7B-2026)">
+            </div>
+            <div class="field">
+              <label>School Logo (optional — customizable anytime by Class Admins)</label>
+              <div class="avatar-picker-row">
+                <div id="pf-new-logo-preview" class="logo-preview-box">SC</div>
+                <div class="stack-sm" style="flex:1">
+                  <div class="row">
+                    <label for="pf-new-logo-file" class="btn btn-sm btn-secondary" style="cursor:pointer">🏫 Upload School Logo</label>
+                    <input id="pf-new-logo-file" type="file" accept="image/*" class="sr-only">
+                    <button type="button" id="pf-new-logo-clear" class="btn btn-sm btn-ghost">Remove</button>
+                  </div>
+                  <span class="field-hint">PNG, JPG, or WebP crest/logo. As the creator, you become a <strong>Class Admin</strong> and can designate other classmates as Admins too.</span>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -643,7 +803,13 @@ function openClassAndProfileModal(initialTab = 'join') {
         el.innerHTML = pendingAvatar ? `<img src="${esc(pendingAvatar)}" alt="Avatar preview">` : esc(initials(nm));
         document.querySelectorAll('[data-pcol]').forEach((b) => b.classList.toggle('active', !pendingAvatar && b.dataset.pcol === pendingColor));
       };
+      const syncLogoPreview = () => {
+        const el = document.getElementById('pf-new-logo-preview');
+        if (!el) return;
+        el.innerHTML = pendingSchoolLogo ? `<img src="${esc(pendingSchoolLogo)}" alt="School logo preview">` : 'SC';
+      };
       syncPreview();
+      syncLogoPreview();
 
       document.querySelectorAll('[data-ptab]').forEach((btn) => {
         btn.onclick = () => {
@@ -666,6 +832,19 @@ function openClassAndProfileModal(initialTab = 'join') {
           pendingAvatar = await resizeAvatarFile(file);
           syncPreview();
           toast('Avatar photo ready to save!');
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+
+      document.getElementById('pf-new-logo-clear').onclick = () => { pendingSchoolLogo = ''; syncLogoPreview(); };
+      document.getElementById('pf-new-logo-file').onchange = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+          pendingSchoolLogo = await resizeLogoFile(file);
+          syncLogoPreview();
+          toast('School logo ready!');
         } catch (err) {
           toast(err.message, true);
         }
@@ -699,14 +878,24 @@ function openClassAndProfileModal(initialTab = 'join') {
             closeModal();
             toast('Profile & avatar updated!');
           } else if (activeTab === 'create') {
+            const schoolName = document.getElementById('pf-new-school').value.trim();
             const className = document.getElementById('pf-new-name').value.trim();
             const classCode = document.getElementById('pf-new-code').value.trim().toUpperCase();
             const res = await apiFetch('/api/classes/create', {
               method: 'POST',
-              body: JSON.stringify({ className, classCode, displayName, avatarUrl: pendingAvatar, avatarColor: pendingColor, statusText })
+              body: JSON.stringify({
+                schoolName,
+                schoolLogoUrl: pendingSchoolLogo,
+                className,
+                classCode,
+                displayName,
+                avatarUrl: pendingAvatar,
+                avatarColor: pendingColor,
+                statusText
+              })
             });
             closeModal();
-            toast(`Created class ${res.classId}! Share this code with classmates.`);
+            toast(`Created ${res.name} at ${res.schoolName} (${res.classId})! You are a Class Admin.`);
           } else {
             const classCode = document.getElementById('pf-join-code').value.trim().toUpperCase();
             const res = await apiFetch('/api/classes/join', {
@@ -947,6 +1136,7 @@ function openAssignmentDetailModal(asgId) {
   const completed = new Set(state.profile?.completedAssignmentIds || []);
   const isDone = completed.has(asg.id);
   const isOwner = state.user && asg.ownerId === state.user.uid;
+  const canDelete = isOwner || isCurrentUserAdmin();
 
   openModal(
     asg.title,
@@ -964,7 +1154,7 @@ function openAssignmentDetailModal(asgId) {
           <button type="button" class="btn btn-sm btn-secondary" id="ad-doc">📝 Open / Create Shared Doc</button>
           <button type="button" class="btn btn-sm btn-secondary" id="ad-wb">🎨 Whiteboard Together</button>
           <button type="button" class="btn btn-sm btn-secondary" id="ad-chat">💬 Chat in #${esc(asg.subject)}</button>
-          ${isOwner ? '<button type="button" class="btn btn-sm btn-danger" id="ad-del" style="margin-left:auto">Delete</button>' : ''}
+          ${canDelete ? '<button type="button" class="btn btn-sm btn-danger" id="ad-del" style="margin-left:auto">Delete</button>' : ''}
         </div>
       </div>
     `,
@@ -1104,14 +1294,18 @@ function renderChatView() {
         <div class="stack-sm">
           ${state.members.map((m) => {
             const online = isMemberOnline(m);
+            const memberIsAdmin = isUidClassAdmin(m.uid);
             return `
-              <div class="row" style="font-size:.84rem">
+              <div class="row" style="font-size:.84rem;flex-wrap:nowrap">
                 <div class="avatar-wrap">
                   ${avatarHtml(m, 'sm')}
                   <span class="presence-dot on-light ${online ? '' : 'offline'}"></span>
                 </div>
-                <div style="min-width:0">
-                  <strong class="ellipsis" style="display:block;line-height:1.2">${esc(m.displayName)}</strong>
+                <div style="min-width:0;flex:1">
+                  <div class="row" style="gap:5px;flex-wrap:nowrap">
+                    <strong class="ellipsis" style="line-height:1.2">${esc(m.displayName)}</strong>
+                    ${memberIsAdmin ? roleBadgeHtml(m.uid, { compact: true }) : ''}
+                  </div>
                   <span class="field-hint ellipsis" style="display:block">${esc(online ? (m.statusText || 'Online') : 'Offline')}</span>
                 </div>
               </div>
@@ -1614,21 +1808,26 @@ function renderWhiteboardView() {
 function buildInviteContent(toEmail = '', note = '') {
   const classId = state.profile?.classId || '';
   const className = (state.classroom?.name || `Class ${classId}`).slice(0, 60);
+  const schoolName = getClassSchoolName();
+  const classWithSchool = schoolName && !className.toLowerCase().includes(schoolName.toLowerCase())
+    ? `${className} (${schoolName})`
+    : className;
   const inviterName = state.profile?.displayName || state.user?.displayName || 'Your classmate';
   const inviteUrl = `${window.location.origin}/?code=${encodeURIComponent(classId)}`;
   const cleanNote = String(note || '').trim().slice(0, 240);
-  const subject = `Join ${className} on StudyCircle (Code: ${classId})`;
+  const subject = `Join ${classWithSchool} on StudyCircle (Code: ${classId})`;
 
   const lines = [
     'Hi!',
     '',
-    `${inviterName} invited you to join ${className} on StudyCircle so we can share our homework calendar, chat live, edit study docs, and whiteboard together.`
+    `${inviterName} invited you to join ${classWithSchool} on StudyCircle so we can share our homework calendar, chat live, edit study docs, and whiteboard together.`
   ];
   if (cleanNote) {
     lines.push('', `Message from ${inviterName}: "${cleanNote}"`);
   }
   lines.push(
     '',
+    ...(schoolName ? [`School: ${schoolName}`] : []),
     `Special Class Code: ${classId}`,
     `Join Link: ${inviteUrl}`,
     '',
@@ -1642,7 +1841,7 @@ function buildInviteContent(toEmail = '', note = '') {
   const gmailWebUrl = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(cleanTo)}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyText)}`;
   const mailtoUrl = `mailto:${encodeURIComponent(cleanTo)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyText)}`;
 
-  return { classId, className, inviterName, inviteUrl, cleanTo, cleanNote, subject, bodyText, gmailWebUrl, mailtoUrl };
+  return { classId, className, schoolName, inviterName, inviteUrl, cleanTo, cleanNote, subject, bodyText, gmailWebUrl, mailtoUrl };
 }
 
 async function copyTextSafe(text, successMsg) {
@@ -1922,13 +2121,261 @@ function openInviteFriendsModal(prefill = { email: '', note: '' }) {
   );
 }
 
+/* ================= SCHOOL BRANDING & CLASS ADMINS / PARTICIPANTS ================= */
+function renderClassRolesInModal() {
+  const container = document.getElementById('class-roles-list');
+  if (!container) return;
+
+  const isAdmin = isCurrentUserAdmin();
+  const sorted = state.members.slice().sort((a, b) => {
+    const rank = (m) => (isUidClassCreator(m.uid) ? 0 : isUidClassAdmin(m.uid) ? 1 : 2);
+    return rank(a) - rank(b) || (a.displayName || '').localeCompare(b.displayName || '');
+  });
+
+  const adminCount = sorted.filter((m) => isUidClassAdmin(m.uid)).length;
+  const participantCount = Math.max(0, sorted.length - adminCount);
+  const summaryEl = document.getElementById('class-roles-summary');
+  if (summaryEl) {
+    summaryEl.innerHTML = `
+      <span class="role-badge admin">🛡️ ${adminCount} Admin${adminCount === 1 ? '' : 's'}</span>
+      <span class="role-badge participant">${participantCount} Participant${participantCount === 1 ? '' : 's'}</span>
+    `;
+  }
+
+  if (!sorted.length) {
+    container.innerHTML = '<div class="field-hint">No class members loaded yet.</div>';
+    return;
+  }
+
+  container.innerHTML = sorted.map((m) => {
+    const online = isMemberOnline(m);
+    const creator = isUidClassCreator(m.uid);
+    const memberAdmin = isUidClassAdmin(m.uid);
+    const isMe = state.user && m.uid === state.user.uid;
+    let actionHtml = '';
+    if (isAdmin) {
+      if (creator) {
+        actionHtml = '<span class="field-hint">Class Creator</span>';
+      } else if (memberAdmin) {
+        actionHtml = `<button type="button" class="btn btn-sm btn-ghost" data-role-uid="${esc(m.uid)}" data-make-admin="false">Set as Participant</button>`;
+      } else {
+        actionHtml = `<button type="button" class="btn btn-sm btn-secondary" data-role-uid="${esc(m.uid)}" data-make-admin="true">🛡️ Make Admin</button>`;
+      }
+    }
+    return `
+      <div class="item-card row-between" style="padding:10px 12px">
+        <div class="row" style="min-width:0">
+          <div class="avatar-wrap">
+            ${avatarHtml(m, 'sm')}
+            <span class="presence-dot on-light ${online ? '' : 'offline'}"></span>
+          </div>
+          <div style="min-width:0">
+            <div class="row" style="gap:6px">
+              <strong class="ellipsis">${esc(m.displayName)}${isMe ? ' (You)' : ''}</strong>
+              ${roleBadgeHtml(m.uid)}
+            </div>
+            <div class="field-hint ellipsis">${esc(online ? (m.statusText || 'Online') : 'Offline')}</div>
+          </div>
+        </div>
+        <div>${actionHtml}</div>
+      </div>
+    `;
+  }).join('');
+
+  container.querySelectorAll('[data-role-uid]').forEach((btn) => {
+    btn.onclick = async () => {
+      const targetUid = btn.dataset.roleUid;
+      const makeAdmin = btn.dataset.makeAdmin === 'true';
+      const errBox = document.getElementById('cs-roles-error');
+      if (errBox) errBox.classList.add('hidden');
+      btn.disabled = true;
+      btn.textContent = 'Updating...';
+      try {
+        await apiFetch(`/api/classes/${encodeURIComponent(state.profile.classId)}/admins`, {
+          method: 'POST',
+          body: JSON.stringify({ targetUid, makeAdmin })
+        });
+        toast(makeAdmin ? 'Promoted classmate to Class Admin!' : 'Updated member to Participant.');
+      } catch (err) {
+        if (errBox) {
+          errBox.textContent = err.message || 'Could not update role.';
+          errBox.classList.remove('hidden');
+        }
+        btn.disabled = false;
+        btn.textContent = makeAdmin ? '🛡️ Make Admin' : 'Set as Participant';
+      }
+    };
+  });
+}
+
+function openClassSettingsModal(initialTab = 'branding') {
+  if (!state.user || !state.profile?.classId) {
+    toast('Join or create a class first.', true);
+    return;
+  }
+
+  const isAdmin = isCurrentUserAdmin();
+  const classId = state.profile.classId;
+  const className = state.classroom?.name || `Class ${classId}`;
+  const schoolName = getClassSchoolName();
+  let activeTab = initialTab;
+  let pendingLogo = state.classroom?.schoolLogoUrl || '';
+
+  openModal(
+    isAdmin ? `School Branding & Admins · ${classId}` : `School Info & Class Roles · ${classId}`,
+    `
+      <div class="stack-md">
+        <div class="tabs">
+          <button type="button" class="tab-btn ${activeTab === 'branding' ? 'active' : ''}" data-cstab="branding">🏫 School Branding</button>
+          <button type="button" class="tab-btn ${activeTab === 'roles' ? 'active' : ''}" data-cstab="roles">🛡️ Admins &amp; Participants</button>
+        </div>
+
+        <div id="cs-tab-branding" class="stack-sm ${activeTab !== 'branding' ? 'hidden' : ''}">
+          ${isAdmin ? `
+            <div class="callout info">
+              As a <strong>Class Admin</strong>, you can customize your school name and upload a school logo. Changes update live for everyone in <strong class="mono">${esc(classId)}</strong>.
+            </div>
+            <form id="class-branding-form" class="stack-sm">
+              <div class="field">
+                <label>School Logo</label>
+                <div class="avatar-picker-row">
+                  <div id="cs-logo-preview" class="logo-preview-box">SC</div>
+                  <div class="stack-sm" style="flex:1">
+                    <div class="row">
+                      <label for="cs-logo-file" class="btn btn-sm btn-secondary" style="cursor:pointer">🏫 Upload School Logo</label>
+                      <input id="cs-logo-file" type="file" accept="image/*" class="sr-only">
+                      <button type="button" id="cs-logo-clear" class="btn btn-sm btn-ghost">Remove Logo</button>
+                    </div>
+                    <span class="field-hint">PNG, JPG, or WebP school crest or emblem. Appears in the sidebar header and topbar for the whole class.</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="cs-school-name">School Name</label>
+                <input id="cs-school-name" class="input" maxlength="80" value="${esc(schoolName)}" placeholder="e.g., Oakridge Middle School" required>
+              </div>
+
+              <div class="field">
+                <label for="cs-class-name">Class Name</label>
+                <input id="cs-class-name" class="input" maxlength="60" value="${esc(className)}" placeholder="e.g., Grade 7 Homeroom B" required>
+              </div>
+
+              <div id="cs-brand-error" class="callout danger hidden" role="alert"></div>
+              <div class="row-between" style="margin-top:4px">
+                <button type="button" id="cs-cancel" class="btn btn-secondary">Close</button>
+                <button type="submit" id="cs-save-brand" class="btn btn-primary">💾 Save School Branding</button>
+              </div>
+            </form>
+          ` : `
+            <div class="item-card stack-sm" style="background:#F8FAFC">
+              <div class="row" style="gap:14px">
+                <div class="logo-preview-box">${pendingLogo ? `<img src="${esc(pendingLogo)}" alt="School logo">` : 'SC'}</div>
+                <div>
+                  <strong style="font-size:1.05rem;display:block">${esc(schoolName || 'StudyCircle School')}</strong>
+                  <div class="field-hint">${esc(className)} · Code <span class="mono">${esc(classId)}</span></div>
+                  <div style="margin-top:6px">${roleBadgeHtml(state.user.uid)}</div>
+                </div>
+              </div>
+            </div>
+            <div class="callout">
+              You are a <strong>Participant</strong> in this class. Only designated <strong>Class Admins</strong> can customize the school name, upload a school logo, or promote other admins.
+            </div>
+          `}
+        </div>
+
+        <div id="cs-tab-roles" class="stack-sm ${activeTab !== 'roles' ? 'hidden' : ''}">
+          <div class="row-between">
+            <div class="field-hint">${isAdmin
+              ? 'Designate classmates as <strong>Class Admins</strong> so they can also customize school branding and help manage the class.'
+              : 'Class Admins can update school branding and designate other admins. Participants collaborate on calendars, chat, docs, and whiteboards.'}</div>
+            <div id="class-roles-summary" class="row" style="gap:6px"></div>
+          </div>
+          <div id="cs-roles-error" class="callout danger hidden" role="alert"></div>
+          <div id="class-roles-list" class="stack-sm"></div>
+        </div>
+      </div>
+    `,
+    () => {
+      renderClassRolesInModal();
+
+      document.querySelectorAll('[data-cstab]').forEach((btn) => {
+        btn.onclick = () => {
+          activeTab = btn.dataset.cstab;
+          document.querySelectorAll('[data-cstab]').forEach((b) => b.classList.toggle('active', b.dataset.cstab === activeTab));
+          document.getElementById('cs-tab-branding').classList.toggle('hidden', activeTab !== 'branding');
+          document.getElementById('cs-tab-roles').classList.toggle('hidden', activeTab !== 'roles');
+        };
+      });
+
+      if (isAdmin) {
+        const syncLogo = () => {
+          const el = document.getElementById('cs-logo-preview');
+          if (!el) return;
+          el.innerHTML = pendingLogo ? `<img src="${esc(pendingLogo)}" alt="School logo preview">` : 'SC';
+        };
+        syncLogo();
+
+        document.getElementById('cs-logo-clear').onclick = () => { pendingLogo = ''; syncLogo(); };
+        document.getElementById('cs-logo-file').onchange = async (e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          try {
+            pendingLogo = await resizeLogoFile(file);
+            syncLogo();
+            toast('School logo ready — click Save School Branding to apply!');
+          } catch (err) {
+            toast(err.message, true);
+          }
+        };
+        document.getElementById('cs-cancel').onclick = closeModal;
+
+        document.getElementById('class-branding-form').onsubmit = async (e) => {
+          e.preventDefault();
+          const errBox = document.getElementById('cs-brand-error');
+          const saveBtn = document.getElementById('cs-save-brand');
+          errBox.classList.add('hidden');
+
+          const nextSchoolName = document.getElementById('cs-school-name').value.trim();
+          const nextClassName = document.getElementById('cs-class-name').value.trim();
+          saveBtn.disabled = true;
+          saveBtn.textContent = 'Saving...';
+
+          try {
+            await apiFetch(`/api/classes/${encodeURIComponent(classId)}/branding`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                schoolName: nextSchoolName,
+                className: nextClassName,
+                schoolLogoUrl: pendingLogo
+              })
+            });
+            closeModal();
+            toast('School branding updated for the entire class!');
+          } catch (err) {
+            errBox.textContent = err.message || 'Could not update school branding.';
+            errBox.classList.remove('hidden');
+          } finally {
+            saveBtn.disabled = false;
+            saveBtn.textContent = '💾 Save School Branding';
+          }
+        };
+      }
+    }
+  );
+}
+
 function openOnlineModal() {
+  const isAdmin = isCurrentUserAdmin();
   openModal(
     `Classmates in ${state.profile?.classId || 'Your Class'}`,
     `<div class="stack-sm">
       <div class="row-between">
         <div class="field-hint">Share class code <strong class="mono">${esc(state.profile?.classId || '')}</strong> so classmates can join!</div>
-        <button type="button" id="online-invite-btn" class="btn btn-sm btn-warm">✉️ Invite Friends</button>
+        <div class="row">
+          <button type="button" id="online-roles-btn" class="btn btn-sm btn-secondary">${isAdmin ? '⚙️ Manage Admins' : '🛡️ View Roles'}</button>
+          <button type="button" id="online-invite-btn" class="btn btn-sm btn-warm">✉️ Invite Friends</button>
+        </div>
       </div>
       ${state.members.map((m) => {
         const online = isMemberOnline(m);
@@ -1940,7 +2387,10 @@ function openOnlineModal() {
                 <span class="presence-dot on-light ${online ? '' : 'offline'}"></span>
               </div>
               <div>
-                <strong>${esc(m.displayName)}</strong>
+                <div class="row" style="gap:6px">
+                  <strong>${esc(m.displayName)}</strong>
+                  ${roleBadgeHtml(m.uid)}
+                </div>
                 <div class="field-hint">${esc(online ? (m.statusText || 'Online') : 'Offline')}</div>
               </div>
             </div>
@@ -1950,8 +2400,10 @@ function openOnlineModal() {
       }).join('')}
     </div>`,
     () => {
-      const btn = document.getElementById('online-invite-btn');
-      if (btn) btn.onclick = () => openInviteFriendsModal();
+      const inviteBtn = document.getElementById('online-invite-btn');
+      if (inviteBtn) inviteBtn.onclick = () => openInviteFriendsModal();
+      const rolesBtn = document.getElementById('online-roles-btn');
+      if (rolesBtn) rolesBtn.onclick = () => openClassSettingsModal('roles');
     }
   );
 }
@@ -2024,6 +2476,8 @@ document.getElementById('btn-menu-toggle').onclick = openDrawer;
 document.getElementById('drawer-backdrop').onclick = closeDrawer;
 document.getElementById('btn-sb-signin').onclick = ensureSignedIn;
 document.getElementById('btn-top-signin').onclick = ensureSignedIn;
+document.getElementById('btn-top-settings').onclick = () => openClassSettingsModal('branding');
+document.getElementById('btn-sb-settings').onclick = () => { closeDrawer(); openClassSettingsModal('branding'); };
 document.getElementById('btn-top-invite').onclick = () => openInviteFriendsModal();
 document.getElementById('btn-sb-invite').onclick = () => { closeDrawer(); openInviteFriendsModal(); };
 document.getElementById('btn-top-class').onclick = () => openClassAndProfileModal('join');
