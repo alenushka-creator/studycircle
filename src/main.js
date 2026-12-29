@@ -30,6 +30,12 @@ import {
 const SUBJECTS = ['Greek', 'Math', 'History', 'ELA', 'Science', 'Technology'];
 const CHANNELS = ['All Class', ...SUBJECTS];
 const PRESET_COLORS = ['#0D7377', '#2563EB', '#4F46E5', '#D97706', '#059669', '#E0523D'];
+const STATUS_OPTIONS = [
+  'Online - Ready to Collaborate',
+  'Offline',
+  'Busy',
+  'Do not disturb'
+];
 const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$/;
 
 const urlParams = new URLSearchParams(window.location.search);
@@ -100,10 +106,28 @@ function avatarHtml(person, sizeCls = '') {
   return `<div class="${cls}" style="background:${esc(color)}">${esc(initials(name))}</div>`;
 }
 
+function normalizeStatusText(raw) {
+  return STATUS_OPTIONS.includes(raw) ? raw : STATUS_OPTIONS[0];
+}
+
 function isMemberOnline(m) {
   if (!m) return false;
+  if (m.statusText === 'Offline') return false;
   if (state.user && m.uid === state.user.uid) return true;
   return Boolean(m.isOnline) && (Date.now() - Number(m.lastSeen || 0) < 180000);
+}
+
+function getMemberEffectiveStatus(m) {
+  if (!isMemberOnline(m)) return 'Offline';
+  return normalizeStatusText(m?.statusText);
+}
+
+function presenceDotClass(m) {
+  const st = getMemberEffectiveStatus(m);
+  if (st === 'Offline') return 'offline';
+  if (st === 'Busy') return 'busy';
+  if (st === 'Do not disturb') return 'dnd';
+  return '';
 }
 
 function formatTime(ts) {
@@ -372,8 +396,9 @@ function clearSubscriptions() {
 async function touchPresence(online = true) {
   if (!state.user || !state.profile?.classId) return;
   try {
+    const manualOffline = state.profile?.statusText === 'Offline';
     await updateDoc(doc(db, 'users', state.user.uid), {
-      isOnline: online,
+      isOnline: Boolean(online) && !manualOffline,
       lastSeen: Date.now(),
       updatedAt: Date.now()
     });
@@ -549,12 +574,19 @@ function renderChrome() {
 
   if (signedIn) {
     const displayName = state.profile?.displayName || state.user.displayName || 'Student';
-    const statusText = state.profile?.statusText || 'Online';
+    const currentStatus = normalizeStatusText(state.profile?.statusText);
     const avatarUrl = state.profile?.avatarUrl || state.user.photoURL || '';
     const avatarColor = state.profile?.avatarColor || '#0D7377';
 
     document.getElementById('sb-user-name').textContent = displayName;
-    document.getElementById('sb-user-status').textContent = statusText;
+    const statusSel = document.getElementById('sb-user-status');
+    statusSel.value = currentStatus;
+    statusSel.disabled = !hasClass;
+    const userDot = document.getElementById('sb-user-dot');
+    const dotCls = presenceDotClass({ uid: state.user.uid, statusText: currentStatus, isOnline: currentStatus !== 'Offline', lastSeen: Date.now() });
+    userDot.className = `presence-dot${dotCls ? ' ' + dotCls : ''}`;
+    userDot.title = currentStatus;
+
     const sbAv = document.getElementById('sb-user-avatar');
     sbAv.style.background = avatarColor;
     sbAv.innerHTML = avatarUrl ? `<img src="${esc(avatarUrl)}" alt="Your avatar">` : esc(initials(displayName));
@@ -581,21 +613,22 @@ function renderChrome() {
     onlineList.innerHTML = '<div class="online-empty">Share your class code to invite classmates!</div>';
   } else {
     onlineList.innerHTML = state.members.map((m) => {
-      const online = isMemberOnline(m);
       const isMe = state.user && m.uid === state.user.uid;
       const memberIsAdmin = isUidClassAdmin(m.uid);
+      const effStatus = getMemberEffectiveStatus(m);
+      const dotCls = presenceDotClass(m);
       return `
         <div class="online-person">
           <div class="avatar-wrap">
             ${avatarHtml(m, 'sm')}
-            <span class="presence-dot ${online ? '' : 'offline'}"></span>
+            <span class="presence-dot${dotCls ? ' ' + dotCls : ''}" title="${esc(effStatus)}"></span>
           </div>
           <div style="min-width:0;flex:1">
             <div class="row" style="gap:5px;flex-wrap:nowrap">
               <div class="ellipsis" style="font-weight:600">${esc(m.displayName)}${isMe ? ' (You)' : ''}</div>
               ${memberIsAdmin ? roleBadgeHtml(m.uid, { onDark: true, compact: true }) : ''}
             </div>
-            <div class="ellipsis" style="font-size:.7rem;color:var(--on-dark-muted)">${esc(online ? (m.statusText || 'Online') : 'Offline')}</div>
+            <div class="ellipsis" style="font-size:.7rem;color:var(--on-dark-muted)">${esc(effStatus)}</div>
           </div>
         </div>
       `;
@@ -744,10 +777,10 @@ function openClassAndProfileModal(initialTab = 'join') {
           </div>
 
           <div class="field">
-            <label for="pf-status">Online Status</label>
+            <label for="pf-status">Status</label>
             <select id="pf-status" class="select">
-              ${['Online — Ready to collaborate', 'Working on Math homework', 'Studying Greek vocab', 'Writing ELA draft', 'Science lab prep', 'Building Tech project'].map((st) =>
-                `<option value="${esc(st)}" ${p.statusText === st ? 'selected' : ''}>${esc(st)}</option>`
+              ${STATUS_OPTIONS.map((st) =>
+                `<option value="${esc(st)}" ${normalizeStatusText(p.statusText) === st ? 'selected' : ''}>${esc(st)}</option>`
               ).join('')}
             </select>
           </div>
@@ -858,7 +891,7 @@ function openClassAndProfileModal(initialTab = 'join') {
         errBox.classList.add('hidden');
 
         const displayName = document.getElementById('pf-name').value.trim();
-        const statusText = document.getElementById('pf-status').value;
+        const statusText = normalizeStatusText(document.getElementById('pf-status').value);
         if (!displayName) return;
 
         submitBtn.disabled = true;
@@ -871,7 +904,7 @@ function openClassAndProfileModal(initialTab = 'join') {
               avatarUrl: pendingAvatar,
               avatarColor: pendingColor,
               statusText,
-              isOnline: true,
+              isOnline: statusText !== 'Offline',
               lastSeen: Date.now(),
               updatedAt: Date.now()
             });
@@ -1293,20 +1326,21 @@ function renderChatView() {
         </div>
         <div class="stack-sm">
           ${state.members.map((m) => {
-            const online = isMemberOnline(m);
             const memberIsAdmin = isUidClassAdmin(m.uid);
+            const effStatus = getMemberEffectiveStatus(m);
+            const dotCls = presenceDotClass(m);
             return `
               <div class="row" style="font-size:.84rem;flex-wrap:nowrap">
                 <div class="avatar-wrap">
                   ${avatarHtml(m, 'sm')}
-                  <span class="presence-dot on-light ${online ? '' : 'offline'}"></span>
+                  <span class="presence-dot on-light${dotCls ? ' ' + dotCls : ''}" title="${esc(effStatus)}"></span>
                 </div>
                 <div style="min-width:0;flex:1">
                   <div class="row" style="gap:5px;flex-wrap:nowrap">
                     <strong class="ellipsis" style="line-height:1.2">${esc(m.displayName)}</strong>
                     ${memberIsAdmin ? roleBadgeHtml(m.uid, { compact: true }) : ''}
                   </div>
-                  <span class="field-hint ellipsis" style="display:block">${esc(online ? (m.statusText || 'Online') : 'Offline')}</span>
+                  <span class="field-hint ellipsis" style="display:block">${esc(effStatus)}</span>
                 </div>
               </div>
             `;
@@ -2148,7 +2182,8 @@ function renderClassRolesInModal() {
   }
 
   container.innerHTML = sorted.map((m) => {
-    const online = isMemberOnline(m);
+    const effStatus = getMemberEffectiveStatus(m);
+    const dotCls = presenceDotClass(m);
     const creator = isUidClassCreator(m.uid);
     const memberAdmin = isUidClassAdmin(m.uid);
     const isMe = state.user && m.uid === state.user.uid;
@@ -2167,14 +2202,14 @@ function renderClassRolesInModal() {
         <div class="row" style="min-width:0">
           <div class="avatar-wrap">
             ${avatarHtml(m, 'sm')}
-            <span class="presence-dot on-light ${online ? '' : 'offline'}"></span>
+            <span class="presence-dot on-light${dotCls ? ' ' + dotCls : ''}" title="${esc(effStatus)}"></span>
           </div>
           <div style="min-width:0">
             <div class="row" style="gap:6px">
               <strong class="ellipsis">${esc(m.displayName)}${isMe ? ' (You)' : ''}</strong>
               ${roleBadgeHtml(m.uid)}
             </div>
-            <div class="field-hint ellipsis">${esc(online ? (m.statusText || 'Online') : 'Offline')}</div>
+            <div class="field-hint ellipsis">${esc(effStatus)}</div>
           </div>
         </div>
         <div>${actionHtml}</div>
@@ -2378,23 +2413,25 @@ function openOnlineModal() {
         </div>
       </div>
       ${state.members.map((m) => {
-        const online = isMemberOnline(m);
+        const effStatus = getMemberEffectiveStatus(m);
+        const dotCls = presenceDotClass(m);
+        const pillCls = effStatus === 'Online - Ready to Collaborate' ? 'done' : effStatus === 'Offline' ? 'upload' : 'api';
         return `
           <div class="item-card row-between">
             <div class="row">
               <div class="avatar-wrap">
                 ${avatarHtml(m)}
-                <span class="presence-dot on-light ${online ? '' : 'offline'}"></span>
+                <span class="presence-dot on-light${dotCls ? ' ' + dotCls : ''}" title="${esc(effStatus)}"></span>
               </div>
               <div>
                 <div class="row" style="gap:6px">
                   <strong>${esc(m.displayName)}</strong>
                   ${roleBadgeHtml(m.uid)}
                 </div>
-                <div class="field-hint">${esc(online ? (m.statusText || 'Online') : 'Offline')}</div>
+                <div class="field-hint">${esc(effStatus)}</div>
               </div>
             </div>
-            <span class="source-pill ${online ? 'done' : 'upload'}">${online ? 'Online' : 'Offline'}</span>
+            <span class="source-pill ${pillCls}">${esc(effStatus === 'Online - Ready to Collaborate' ? 'Online' : effStatus)}</span>
           </div>
         `;
       }).join('')}
@@ -2485,6 +2522,21 @@ document.getElementById('btn-edit-profile').onclick = () => openClassAndProfileM
 document.getElementById('btn-top-upload').onclick = openUploadAssignmentModal;
 document.getElementById('btn-top-api').onclick = openApiPullModal;
 document.getElementById('btn-online-pill').onclick = openOnlineModal;
+document.getElementById('sb-user-status').onchange = async (e) => {
+  if (!state.user || !state.profile?.classId) return;
+  const nextStatus = normalizeStatusText(e.target.value);
+  try {
+    await updateDoc(doc(db, 'users', state.user.uid), {
+      statusText: nextStatus,
+      isOnline: nextStatus !== 'Offline',
+      lastSeen: Date.now(),
+      updatedAt: Date.now()
+    });
+    toast(`Status updated to "${nextStatus}".`);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${state.user.uid}`);
+  }
+};
 document.getElementById('modal-close').onclick = closeModal;
 document.getElementById('modal-backdrop').onclick = (e) => { if (e.target.id === 'modal-backdrop') closeModal(); };
 document.getElementById('btn-signout').onclick = async () => {

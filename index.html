@@ -56,14 +56,19 @@
           <div class="profile-row">
             <div class="avatar-wrap">
               <div id="sb-user-avatar" class="avatar">ST</div>
-              <span class="presence-dot" title="Online"></span>
+              <span id="sb-user-dot" class="presence-dot" title="Online - Ready to Collaborate"></span>
             </div>
             <div style="min-width:0;flex:1">
               <div class="row" style="gap:6px;flex-wrap:nowrap">
                 <div id="sb-user-name" class="ellipsis" style="font-weight:700;font-size:.88rem">Student</div>
                 <span id="sb-user-role" class="role-badge on-dark hidden">Participant</span>
               </div>
-              <div id="sb-user-status" class="ellipsis" style="font-size:.73rem;color:var(--on-dark-muted)">Online</div>
+              <select id="sb-user-status" class="sidebar-status-select" aria-label="Your status">
+                <option value="Online - Ready to Collaborate">Online - Ready to Collaborate</option>
+                <option value="Offline">Offline</option>
+                <option value="Busy">Busy</option>
+                <option value="Do not disturb">Do not disturb</option>
+              </select>
             </div>
           </div>
           <div class="row" style="gap:6px">

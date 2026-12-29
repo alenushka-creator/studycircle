@@ -232,7 +232,7 @@ app.post('/api/classes/create', requireAuth, async (req, res) => {
     const displayName = String(req.body?.displayName || req.user.name || 'Student').trim().slice(0, 40);
     const avatarColor = HEX_COLOR_RE.test(req.body?.avatarColor) ? req.body.avatarColor : '#0D7377';
     const avatarUrl = sanitizeAvatar(req.body?.avatarUrl || req.user.picture || '');
-    const statusText = String(req.body?.statusText || 'Online — Ready to collaborate').trim().slice(0, 80);
+    const statusText = String(req.body?.statusText || 'Online - Ready to Collaborate').trim().slice(0, 80);
 
     if (schoolName.length < 2) {
       return res.status(400).json({ error: 'Please enter a school name (at least 2 characters).' });
@@ -268,7 +268,7 @@ app.post('/api/classes/create', requireAuth, async (req, res) => {
       avatarColor,
       statusText,
       classId,
-      isOnline: true,
+      isOnline: statusText !== 'Offline',
       lastSeen: now,
       completedAssignmentIds: [],
       updatedAt: now
@@ -289,7 +289,7 @@ app.post('/api/classes/join', requireAuth, async (req, res) => {
     const displayName = String(req.body?.displayName || req.user.name || 'Student').trim().slice(0, 40);
     const avatarColor = HEX_COLOR_RE.test(req.body?.avatarColor) ? req.body.avatarColor : '#0D7377';
     const avatarUrl = sanitizeAvatar(req.body?.avatarUrl || req.user.picture || '');
-    const statusText = String(req.body?.statusText || 'Online — Ready to collaborate').trim().slice(0, 80);
+    const statusText = String(req.body?.statusText || 'Online - Ready to Collaborate').trim().slice(0, 80);
 
     if (!CLASS_CODE_RE.test(classId)) {
       return res.status(400).json({ error: 'Class code must be 4–20 letters, numbers, or hyphens (e.g., OAK-7B-2026).' });
@@ -331,7 +331,7 @@ app.post('/api/classes/join', requireAuth, async (req, res) => {
       avatarColor,
       statusText,
       classId,
-      isOnline: true,
+      isOnline: statusText !== 'Offline',
       lastSeen: now,
       completedAssignmentIds: prevCompleted,
       updatedAt: now

@@ -183,8 +183,26 @@ h1, h2, h3, h4, p { margin-top: 0; }
   background: var(--green);
 }
 .presence-dot.on-light { border-color: #fff; }
-.presence-dot.away { background: var(--amber); }
+.presence-dot.away, .presence-dot.busy { background: var(--amber); }
+.presence-dot.dnd { background: var(--coral); }
 .presence-dot.offline { background: #64748B; }
+
+.sidebar-status-select {
+  margin-top: 3px;
+  width: 100%;
+  max-width: 100%;
+  font-size: .73rem;
+  color: var(--on-dark);
+  background: rgba(255,255,255,.1);
+  border: 1px solid rgba(255,255,255,.18);
+  border-radius: 6px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.sidebar-status-select option {
+  color: var(--text);
+  background: #FFFFFF;
+}
 
 .sidebar-footer {
   margin-top: auto;
