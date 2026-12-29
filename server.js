@@ -23,61 +23,68 @@ const adminAuth = getAuth();
 const adminDb = getFirestore(firebaseConfig.firestoreDatabaseId);
 
 const VALID_SUBJECTS = ['Greek', 'Math', 'History', 'ELA', 'Science', 'Technology'];
+const VALID_API_PROVIDERS = ['Google Classroom', 'Schoology'];
 const CLASS_CODE_RE = /^[A-Z0-9-]{4,20}$/;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 const LMS_API_FEED = [
   {
     idSuffix: 'api-math-ratios',
+    provider: 'Google Classroom',
     subject: 'Math',
     title: 'Fractions, Ratios & Real-World Scaling (Q1–Q4)',
     dueDate: '2026-12-30',
-    sourceLabel: 'Synced via Google Classroom API',
+    sourceLabel: 'Synced via Google Classroom',
     fileName: 'fractions_ratios_set.pdf',
     details: 'Solve scaling ratio, unit rate, and dividing fractions (3/4 ÷ 1/8) problems using bar models or ratio tables.'
   },
   {
     idSuffix: 'api-greek-school',
+    provider: 'Schoology',
     subject: 'Greek',
     title: '«Μια μέρα στο σχολείο»: Articles (ο/η/το) & -ω Verbs',
     dueDate: '2026-12-31',
-    sourceLabel: 'Synced via School LMS API',
+    sourceLabel: 'Synced via Schoology',
     fileName: 'greek_articles_verbs.pdf',
     details: 'Match ο/η/το to school nouns (βιβλίο, τάξη, δάσκαλος, βιβλιοθήκη) and conjugate διαβάζω & γράφω.'
   },
   {
     idSuffix: 'api-ela-cer',
+    provider: 'Google Classroom',
     subject: 'ELA',
     title: 'CER Paragraph: Character Choices in "The Science Fair Bet"',
     dueDate: '2027-01-02',
-    sourceLabel: 'Synced via Google Classroom API',
+    sourceLabel: 'Synced via Google Classroom',
     fileName: 'science_fair_bet_excerpt.docx',
     details: 'Write a Claim–Evidence–Reasoning paragraph with a 6–12 word embedded quote explaining why Leo restarts the volcano model.'
   },
   {
     idSuffix: 'api-sci-pond',
+    provider: 'Schoology',
     subject: 'Science',
     title: 'Pond Ecosystem Food Web & 10% Energy Rule',
     dueDate: '2027-01-04',
-    sourceLabel: 'Synced via Canvas LMS API',
+    sourceLabel: 'Synced via Schoology',
     fileName: 'pond_food_web_lab.pdf',
     details: 'Organize Algae, Mayfly Larvae, Minnows, Bullfrogs, Blue Heron, and Decomposers with energy arrows and compute the 10% rule.'
   },
   {
     idSuffix: 'api-his-greece',
+    provider: 'Schoology',
     subject: 'History',
     title: 'Athens vs. Sparta Primary Source Comparison',
     dueDate: '2027-01-05',
-    sourceLabel: 'Synced via School LMS API',
+    sourceLabel: 'Synced via Schoology',
     fileName: 'athens_sparta_sources.pdf',
     details: 'Compare governance, schooling, and daily life in Athens and Sparta citing Pericles and Xenophon.'
   },
   {
     idSuffix: 'api-tech-grid',
+    provider: 'Google Classroom',
     subject: 'Technology',
     title: 'Responsive Webpage Layout & Debugging Lab',
     dueDate: '2027-01-06',
-    sourceLabel: 'Synced via Google Classroom API',
+    sourceLabel: 'Synced via Google Classroom',
     fileName: 'responsive_grid_lab.zip',
     details: 'Build a semantic 2-column webpage layout and trace an if/else quiz timer flowchart.'
   }
@@ -494,7 +501,73 @@ app.post('/api/classes/:classId/admins', requireAuth, async (req, res) => {
   }
 });
 
-// Pull assignments via classroom API connector (supports custom JSON feed URL or built-in LMS sync)
+function isPrivateOrLocalHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (!h || h === 'localhost' || h === '::1' || h === '[::1]' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+  return false;
+}
+
+function inferSubjectFromText(text, fallbackSubject = 'Technology') {
+  const lower = String(text || '').toLowerCase();
+  if (/(greek|ελλην|αρχα|δάσκαλος|βιβλίο|τάξη)/i.test(lower)) return 'Greek';
+  if (/(math|algebra|geometry|fraction|ratio|equation|calculus|arithmetic)/i.test(lower)) return 'Math';
+  if (/(history|social studies|civics|athens|sparta|revolution|empire|geography|primary source)/i.test(lower)) return 'History';
+  if (/(ela|english|reading|essay|literature|grammar|writing|novel|poem|cer paragraph)/i.test(lower)) return 'ELA';
+  if (/(science|biology|chemistry|physics|lab|ecosystem|food web|planet|cell|experiment)/i.test(lower)) return 'Science';
+  if (/(tech|coding|computer|python|javascript|html|css|robot|stem|flowchart|debug)/i.test(lower)) return 'Technology';
+  return VALID_SUBJECTS.includes(fallbackSubject) ? fallbackSubject : 'Technology';
+}
+
+function unescapeIcsText(val) {
+  return String(val || '')
+    .replace(/\\n/gi, '\n')
+    .replace(/\\,/g, ',')
+    .replace(/\\;/g, ';')
+    .replace(/\\\\/g, '\\')
+    .trim();
+}
+
+function parseIcsDate(raw) {
+  const m = String(raw || '').match(/(\d{4})(\d{2})(\d{2})/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+}
+
+function parseIcsAssignments(rawIcs, provider, defaultSubject) {
+  const unfolded = String(rawIcs || '').replace(/\r\n/g, '\n').replace(/\n[ \t]/g, '');
+  const blocks = unfolded.split('BEGIN:VEVENT').slice(1);
+  const items = [];
+  for (const block of blocks) {
+    const endIdx = block.indexOf('END:VEVENT');
+    const body = endIdx >= 0 ? block.slice(0, endIdx) : block;
+    const fields = {};
+    for (const line of body.split('\n')) {
+      const colonIdx = line.indexOf(':');
+      if (colonIdx <= 0) continue;
+      const key = line.slice(0, colonIdx).split(';')[0].trim().toUpperCase();
+      const value = line.slice(colonIdx + 1).trim();
+      if (!fields[key]) fields[key] = value;
+    }
+    const title = unescapeIcsText(fields.SUMMARY || '').slice(0, 120);
+    if (!title) continue;
+    const details = unescapeIcsText(fields.DESCRIPTION || `Synced from ${provider} calendar feed.`).slice(0, 1200);
+    const dueDate = parseIcsDate(fields.DUE || fields.DTSTART || fields.DTEND);
+    const subject = inferSubjectFromText(`${title} ${fields.CATEGORIES || ''} ${details}`, defaultSubject);
+    items.push({
+      subject,
+      title,
+      dueDate,
+      details,
+      sourceLabel: `Synced via ${provider}`,
+      fileName: `${provider.toLowerCase().replace(/\s+/g, '_')}_feed.ics`
+    });
+    if (items.length >= 20) break;
+  }
+  return items;
+}
+
+// Pull assignments via Google Classroom or Schoology (supports iCal .ics / webcal:// feeds, JSON feeds, or built-in sample sync)
 app.post('/api/classes/:classId/pull-assignments', requireAuth, async (req, res) => {
   try {
     const classId = String(req.params.classId || '').trim().toUpperCase();
@@ -507,42 +580,96 @@ app.post('/api/classes/:classId/pull-assignments', requireAuth, async (req, res)
       return res.status(403).json({ error: 'You must be a member of this class to sync assignments.' });
     }
 
-    const provider = String(req.body?.provider || 'Google Classroom API').trim().slice(0, 60);
-    const customFeedUrl = String(req.body?.feedUrl || '').trim();
+    const provider = String(req.body?.provider || 'Google Classroom').trim();
+    if (!VALID_API_PROVIDERS.includes(provider)) {
+      return res.status(400).json({ error: 'Only Google Classroom and Schoology connectors are supported.' });
+    }
+
+    const defaultSubject = VALID_SUBJECTS.includes(req.body?.defaultSubject) ? req.body.defaultSubject : 'Technology';
+    const rawFeedUrl = String(req.body?.feedUrl || '').trim();
     const now = Date.now();
     let imported = [];
 
-    if (customFeedUrl) {
+    const existingSnap = await adminDb.collection('assignments').where('classId', '==', classId).get();
+    const existingKeys = new Set(existingSnap.docs.map((d) => `${d.data().title}|${d.data().dueDate}`));
+    const existingTitles = new Set(existingSnap.docs.map((d) => d.data().title));
+
+    if (rawFeedUrl) {
+      const normalizedUrl = rawFeedUrl.replace(/^webcal:\/\//i, 'https://');
       let parsedUrl;
       try {
-        parsedUrl = new URL(customFeedUrl);
+        parsedUrl = new URL(normalizedUrl);
       } catch {
-        return res.status(400).json({ error: 'Feed URL must be a valid https:// URL.' });
+        return res.status(400).json({ error: 'Feed URL must be a valid https:// or webcal:// URL.' });
       }
       if (parsedUrl.protocol !== 'https:') {
-        return res.status(400).json({ error: 'Only https:// classroom JSON feeds are supported.' });
+        return res.status(400).json({ error: 'Only https:// or webcal:// Google Classroom / Schoology feed URLs are supported.' });
       }
-      const response = await fetch(parsedUrl.toString(), { signal: AbortSignal.timeout(6000) });
+      if (isPrivateOrLocalHost(parsedUrl.hostname)) {
+        return res.status(400).json({ error: 'Local or private network URLs are not permitted.' });
+      }
+
+      const response = await fetch(parsedUrl.toString(), { signal: AbortSignal.timeout(8000) });
       if (!response.ok) {
-        return res.status(502).json({ error: `Feed returned HTTP ${response.status}.` });
+        return res.status(502).json({ error: `${provider} feed returned HTTP ${response.status}. Double-check that calendar sharing or feed access is enabled.` });
       }
-      const payload = await response.json();
-      const list = Array.isArray(payload) ? payload : Array.isArray(payload?.assignments) ? payload.assignments : [];
-      imported = list.slice(0, 10).map((item, idx) => ({
-        id: `${classId.toLowerCase()}-ext-${now}-${idx}`,
-        subject: VALID_SUBJECTS.includes(item.subject) ? item.subject : 'Technology',
-        title: String(item.title || 'Synced Assignment').trim().slice(0, 120),
-        dueDate: /^\d{4}-\d{2}-\d{2}$/.test(String(item.dueDate || '')) ? String(item.dueDate) : '2027-01-05',
-        details: String(item.details || item.description || 'Pulled from external classroom JSON API.').trim().slice(0, 1200),
-        sourceLabel: `Synced via ${provider}`,
-        fileName: String(item.fileName || 'api_feed_item.json').slice(0, 120)
-      }));
+      const rawText = (await response.text()).slice(0, 524288);
+      const trimmed = rawText.trim();
+
+      let parsedItems = [];
+      if (trimmed.includes('BEGIN:VCALENDAR') || trimmed.includes('BEGIN:VEVENT')) {
+        parsedItems = parseIcsAssignments(trimmed, provider, defaultSubject);
+      } else {
+        let payload;
+        try {
+          payload = JSON.parse(trimmed);
+        } catch {
+          return res.status(400).json({ error: `Could not parse ${provider} feed. Please provide an iCal (.ics / webcal://) link or a valid JSON feed.` });
+        }
+        const list = Array.isArray(payload)
+          ? payload
+          : Array.isArray(payload?.assignments)
+            ? payload.assignments
+            : Array.isArray(payload?.courseWork)
+              ? payload.courseWork
+              : Array.isArray(payload?.assignment)
+                ? payload.assignment
+                : [];
+        parsedItems = list.slice(0, 20).map((item) => {
+          const title = String(item.title || item.name || 'Synced Assignment').trim().slice(0, 120);
+          const details = String(item.details || item.description || `Synced from ${provider}.`).trim().slice(0, 1200);
+          let dueDate = '2027-01-05';
+          if (/^\d{4}-\d{2}-\d{2}$/.test(String(item.dueDate || ''))) {
+            dueDate = String(item.dueDate);
+          } else if (item.dueDate && typeof item.dueDate === 'object' && item.dueDate.year && item.dueDate.month && item.dueDate.day) {
+            dueDate = `${item.dueDate.year}-${String(item.dueDate.month).padStart(2, '0')}-${String(item.dueDate.day).padStart(2, '0')}`;
+          } else if (typeof item.due === 'string' && /^\d{4}-\d{2}-\d{2}/.test(item.due)) {
+            dueDate = item.due.slice(0, 10);
+          }
+          const subject = VALID_SUBJECTS.includes(item.subject)
+            ? item.subject
+            : inferSubjectFromText(`${title} ${details}`, defaultSubject);
+          return {
+            subject,
+            title,
+            dueDate,
+            details,
+            sourceLabel: `Synced via ${provider}`,
+            fileName: String(item.fileName || `${provider.toLowerCase().replace(/\s+/g, '_')}_feed.json`).slice(0, 120)
+          };
+        });
+      }
+
+      imported = parsedItems
+        .filter((item) => !existingKeys.has(`${item.title}|${item.dueDate}`))
+        .map((item, idx) => ({
+          id: `${classId.toLowerCase()}-ext-${now}-${idx}`,
+          ...item
+        }));
     } else {
-      const existingSnap = await adminDb.collection('assignments').where('classId', '==', classId).get();
-      const existingTitles = new Set(existingSnap.docs.map(d => d.data().title));
       imported = LMS_API_FEED
-        .filter(item => !existingTitles.has(item.title))
-        .map(item => ({
+        .filter((item) => item.provider === provider && !existingTitles.has(item.title))
+        .map((item) => ({
           id: `${classId.toLowerCase()}-${item.idSuffix}`,
           subject: item.subject,
           title: item.title,
@@ -554,7 +681,7 @@ app.post('/api/classes/:classId/pull-assignments', requireAuth, async (req, res)
     }
 
     if (imported.length === 0) {
-      return res.json({ syncedCount: 0, message: 'All assignments from this API feed are already on your class calendar.' });
+      return res.json({ syncedCount: 0, message: `All assignments from this ${provider} feed are already on your class calendar.` });
     }
 
     const batch = adminDb.batch();
@@ -576,10 +703,13 @@ app.post('/api/classes/:classId/pull-assignments', requireAuth, async (req, res)
     }
     await batch.commit();
 
-    return res.json({ syncedCount: imported.length, message: `Synced ${imported.length} assignment(s) via ${provider}.` });
+    return res.json({
+      syncedCount: imported.length,
+      message: `Synced ${imported.length} assignment${imported.length === 1 ? '' : 's'} via ${provider}.`
+    });
   } catch (err) {
     console.error('POST /api/classes/:classId/pull-assignments error:', err);
-    return res.status(500).json({ error: 'Failed to sync assignments from API.' });
+    return res.status(500).json({ error: 'Failed to sync assignments from that feed right now.' });
   }
 });
 

@@ -1106,25 +1106,68 @@ function openUploadAssignmentModal() {
 }
 
 function openApiPullModal() {
+  const PROVIDER_GUIDES = {
+    'Google Classroom': {
+      badge: 'Google Classroom',
+      placeholder: 'https://calendar.google.com/calendar/ical/.../basic.ics (or JSON feed URL)',
+      steps: [
+        'Open <strong>Google Classroom</strong> → click <strong>Calendar</strong> in the left menu → click the link to open in <strong>Google Calendar</strong>.',
+        'Under <strong>My calendars</strong>, hover over your class calendar → click the three dots (<strong>⋮</strong>) → <strong>Settings and sharing</strong>.',
+        'Scroll to <strong>Integrate calendar</strong> and copy the <strong>Secret address in iCal format</strong> (<code>https://calendar.google.com/.../basic.ics</code>) — or paste a JSON export URL from a Google Apps Script Classroom feed.',
+        'Paste the URL below, choose a fallback subject if needed, and click <strong>Pull Assignments Now</strong> (or leave blank to sync sample Google Classroom assignments).'
+      ]
+    },
+    Schoology: {
+      badge: 'Schoology',
+      placeholder: 'https://app.schoology.com/calendar/feed/ical/...ics (or webcal:// / JSON feed)',
+      steps: [
+        'Sign in to <strong>Schoology</strong> and click <strong>Calendar</strong> in the top navigation bar.',
+        'At the bottom left of the calendar, click <strong>Share Calendar</strong> (gear/export icon) and toggle <strong>Enable Calendar Sharing</strong> on.',
+        'Copy the <strong>iCal feed link</strong> (<code>webcal://...</code> or <code>https://...ics</code>) — or paste a JSON feed exported from your Schoology API bridge.',
+        'Paste the URL below, pick a fallback subject if needed, and click <strong>Pull Assignments Now</strong> (or leave blank to sync sample Schoology assignments).'
+      ]
+    }
+  };
+
+  const renderGuideHtml = (prov) => {
+    const g = PROVIDER_GUIDES[prov] || PROVIDER_GUIDES['Google Classroom'];
+    return `
+      <div style="font-weight:700;margin-bottom:6px">📘 How to pull assignments from ${esc(g.badge)}</div>
+      <ol style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;font-size:.83rem">
+        ${g.steps.map((st) => `<li>${st}</li>`).join('')}
+      </ol>
+    `;
+  };
+
   openModal(
-    'Pull Assignments via Classroom API',
+    'Pull Assignments via API (Google Classroom & Schoology)',
     `
       <form id="api-pull-form" class="stack-sm">
-        <div class="callout info">Sync assignments directly into <strong>${esc(state.profile.classId)}</strong> from a classroom connector or a public JSON assignment feed URL.</div>
-        <div class="field">
-          <label for="api-provider">Source Connector</label>
-          <select id="api-provider" class="select">
-            <option value="Google Classroom API">Google Classroom API</option>
-            <option value="Canvas LMS API">Canvas LMS API</option>
-            <option value="School LMS API">School LMS API</option>
-          </select>
+        <div class="grid-2">
+          <div class="field">
+            <label for="api-provider">Source Platform</label>
+            <select id="api-provider" class="select">
+              <option value="Google Classroom">Google Classroom</option>
+              <option value="Schoology">Schoology</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="api-default-subj">Fallback Subject (if auto-detect is unsure)</label>
+            <select id="api-default-subj" class="select">
+              ${SUBJECTS.map((s) => `<option value="${s}" ${s === 'Math' ? 'selected' : ''}>${s}</option>`).join('')}
+            </select>
+          </div>
         </div>
+
+        <div id="api-guide-box" class="callout info">${renderGuideHtml('Google Classroom')}</div>
+
         <div class="field">
-          <label for="api-url">Optional Custom JSON Feed URL (https://)</label>
-          <input id="api-url" class="input" type="url" placeholder="Leave blank to pull built-in class assignments">
-          <span class="field-hint">Expected JSON format: array of <code>{ subject, title, dueDate, details }</code> objects.</span>
+          <label for="api-url">Feed URL (iCal <code>.ics</code> / <code>webcal://</code> or JSON <code>https://</code>)</label>
+          <input id="api-url" class="input" type="text" placeholder="${esc(PROVIDER_GUIDES['Google Classroom'].placeholder)}">
+          <span class="field-hint">Supports iCalendar (<code>.ics</code> / <code>webcal://</code>) feeds directly from Google Classroom or Schoology, or JSON arrays of <code>{ subject, title, dueDate, details }</code>. Leave blank to try built-in sample items.</span>
         </div>
-        <div id="api-err" class="callout danger hidden"></div>
+
+        <div id="api-err" class="callout danger hidden" role="alert"></div>
         <div class="row-between">
           <button type="button" class="btn btn-secondary" id="api-cancel">Cancel</button>
           <button type="submit" class="btn btn-blue" id="api-go">🔄 Pull Assignments Now</button>
@@ -1132,6 +1175,16 @@ function openApiPullModal() {
       </form>
     `,
     () => {
+      const providerSel = document.getElementById('api-provider');
+      const guideBox = document.getElementById('api-guide-box');
+      const urlInput = document.getElementById('api-url');
+
+      providerSel.onchange = () => {
+        const prov = providerSel.value;
+        guideBox.innerHTML = renderGuideHtml(prov);
+        urlInput.placeholder = (PROVIDER_GUIDES[prov] || PROVIDER_GUIDES['Google Classroom']).placeholder;
+      };
+
       document.getElementById('api-cancel').onclick = closeModal;
       document.getElementById('api-pull-form').onsubmit = async (e) => {
         e.preventDefault();
@@ -1144,8 +1197,9 @@ function openApiPullModal() {
           const data = await apiFetch(`/api/classes/${encodeURIComponent(state.profile.classId)}/pull-assignments`, {
             method: 'POST',
             body: JSON.stringify({
-              provider: document.getElementById('api-provider').value,
-              feedUrl: document.getElementById('api-url').value.trim()
+              provider: providerSel.value,
+              defaultSubject: document.getElementById('api-default-subj').value,
+              feedUrl: urlInput.value.trim()
             })
           });
           closeModal();
